@@ -110,7 +110,7 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
     field.backgroundColor = [UIColor secondarySystemBackgroundColor];
     field.textColor = [UIColor labelColor];
     field.font = [UIFont systemFontOfSize:16.0];
-    field.heightAnchor.constraintEqualToConstant(46.0).active = YES;
+    [field.heightAnchor constraintEqualToConstant:46.0].active = YES;
     return field;
 }
 
@@ -124,7 +124,7 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    button.heightAnchor.constraintEqualToConstant(46.0).active = YES;
+    [button.heightAnchor constraintEqualToConstant:46.0].active = YES;
     return button;
 }
 
