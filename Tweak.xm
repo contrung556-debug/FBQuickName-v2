@@ -1,0 +1,357 @@
+#import <UIKit/UIKit.h>
+
+#pragma mark - Vietnamese name data
+
+static NSArray<NSString *> *FBQNSurnames(void) {
+    return @[@"Nguyễn", @"Trần", @"Lê", @"Phạm", @"Hoàng", @"Huỳnh", @"Phan", @"Vũ", @"Võ", @"Đặng",
+             @"Bùi", @"Đỗ", @"Hồ", @"Ngô", @"Dương", @"Lý", @"Đào", @"Đinh", @"Trịnh", @"Mai",
+             @"Cao", @"Tạ", @"Lâm", @"Châu", @"Tô", @"Chu", @"Quách", @"Hà", @"Tăng", @"Thái",
+             @"Kiều", @"La", @"Lưu", @"Mạc", @"Ông", @"Triệu", @"Từ", @"Vương", @"Tôn", @"Phùng"];
+}
+
+static NSArray<NSString *> *FBQNMiddles(void) {
+    return @[@"Văn", @"Thị", @"Hữu", @"Đức", @"Minh", @"Ngọc", @"Thanh", @"Quốc", @"Gia", @"Hoàng",
+             @"Tuấn", @"Anh", @"Khánh", @"Phúc", @"Bảo", @"Xuân", @"Trọng", @"Nhật", @"Thiên", @"Đình",
+             @"Công", @"Thành", @"Kim", @"Mỹ", @"Diệu", @"Thùy", @"Phương", @"Quỳnh", @"Tấn", @"Đăng",
+             @"Mạnh", @"Hải", @"Trung", @"Chí", @"Tường"];
+}
+
+static NSArray<NSString *> *FBQNGivenNames(void) {
+    return @[@"An", @"Anh", @"Bình", @"Bảo", @"Châu", @"Dũng", @"Duy", @"Đạt", @"Đức", @"Giang",
+             @"Hà", @"Hải", @"Hiếu", @"Hoàng", @"Hùng", @"Huy", @"Khang", @"Khánh", @"Khoa", @"Kiên",
+             @"Lan", @"Linh", @"Long", @"Minh", @"My", @"Nam", @"Ngân", @"Ngọc", @"Nhi", @"Nhiên",
+             @"Phong", @"Phúc", @"Phương", @"Quân", @"Quang", @"Quỳnh", @"Sơn", @"Tâm", @"Thảo", @"Thành",
+             @"Thiện", @"Thịnh", @"Thu", @"Trang", @"Trí", @"Trung", @"Tuấn", @"Tú", @"Vy", @"Yến"];
+}
+
+static NSString *FBQNRandom(NSArray<NSString *> *items) {
+    if (items.count == 0) return @"";
+    return items[arc4random_uniform((uint32_t)items.count)];
+}
+
+@class FBQNPanelController;
+
+@interface FBQNStepOneViewController : UIViewController
+@property (nonatomic, copy) NSString *fullName;
+@end
+
+@interface FBQNPanelController : UIViewController
+@property (nonatomic, strong) UITextField *familyField;
+@property (nonatomic, strong) UITextField *givenField;
+@end
+
+#pragma mark - Step 1
+
+@implementation FBQNStepOneViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    UILabel *heading = [[UILabel alloc] init];
+    heading.translatesAutoresizingMaskIntoConstraints = NO;
+    heading.text = @"Bước 1";
+    heading.font = [UIFont boldSystemFontOfSize:25.0];
+    heading.textColor = [UIColor labelColor];
+    [self.view addSubview:heading];
+
+    UILabel *caption = [[UILabel alloc] init];
+    caption.translatesAutoresizingMaskIntoConstraints = NO;
+    caption.text = @"Họ tên đã kiểm tra";
+    caption.font = [UIFont systemFontOfSize:15.0];
+    caption.textColor = [UIColor secondaryLabelColor];
+    [self.view addSubview:caption];
+
+    UILabel *nameLabel = [[UILabel alloc] init];
+    nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    nameLabel.text = self.fullName ?: @"";
+    nameLabel.numberOfLines = 0;
+    nameLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+    nameLabel.textColor = [UIColor labelColor];
+    [self.view addSubview:nameLabel];
+
+    UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
+    back.translatesAutoresizingMaskIntoConstraints = NO;
+    [back setTitle:@"QUAY LẠI" forState:UIControlStateNormal];
+    back.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    [back addTarget:self action:@selector(closeStep) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:back];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [heading.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:30.0],
+        [heading.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24.0],
+        [caption.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:28.0],
+        [caption.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
+        [nameLabel.topAnchor constraintEqualToAnchor:caption.bottomAnchor constant:10.0],
+        [nameLabel.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
+        [nameLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24.0],
+        [back.topAnchor constraintEqualToAnchor:nameLabel.bottomAnchor constant:30.0],
+        [back.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor]
+    ]];
+}
+
+- (void)closeStep {
+    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Name panel
+
+@implementation FBQNPanelController
+
+- (UITextField *)fieldWithPlaceholder:(NSString *)placeholder {
+    UITextField *field = [[UITextField alloc] init];
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    field.placeholder = placeholder;
+    field.borderStyle = UITextBorderStyleRoundedRect;
+    field.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    field.textColor = [UIColor labelColor];
+    field.font = [UIFont systemFontOfSize:16.0];
+    field.heightAnchor.constraintEqualToConstant(46.0).active = YES;
+    return field;
+}
+
+- (UIButton *)buttonWithTitle:(NSString *)title color:(UIColor *)color action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.backgroundColor = color;
+    button.layer.cornerRadius = 11.0;
+    button.clipsToBounds = YES;
+    [button setTitle:title forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.heightAnchor.constraintEqualToConstant(46.0).active = YES;
+    return button;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.48];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor systemBackgroundColor];
+    card.layer.cornerRadius = 20.0;
+    card.layer.shadowColor = UIColor.blackColor.CGColor;
+    card.layer.shadowOpacity = 0.20;
+    card.layer.shadowRadius = 18.0;
+    card.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    [self.view addSubview:card];
+
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.text = @"FBQuickName";
+    title.font = [UIFont boldSystemFontOfSize:22.0];
+    title.textColor = [UIColor labelColor];
+    [card addSubview:title];
+
+    UILabel *subtitle = [[UILabel alloc] init];
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    subtitle.text = @"Nhập họ tên hoặc tạo tên ngẫu nhiên";
+    subtitle.font = [UIFont systemFontOfSize:13.0];
+    subtitle.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:subtitle];
+
+    self.familyField = [self fieldWithPlaceholder:@"Họ và tên đệm"];
+    self.givenField = [self fieldWithPlaceholder:@"Tên"];
+    [card addSubview:self.familyField];
+    [card addSubview:self.givenField];
+
+    UIButton *random = [self buttonWithTitle:@"RANDOM TÊN" color:[UIColor systemIndigoColor] action:@selector(randomName)];
+    UIButton *next = [self buttonWithTitle:@"TIẾP" color:[UIColor systemBlueColor] action:@selector(continueToStepOne)];
+    [card addSubview:random];
+    [card addSubview:next];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [close setTitle:@"ĐÓNG" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    [close addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:close];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:22.0],
+        [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-22.0],
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:22.0],
+        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:5.0],
+        [subtitle.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+        [self.familyField.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor constant:20.0],
+        [self.familyField.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
+        [self.familyField.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
+        [self.givenField.topAnchor constraintEqualToAnchor:self.familyField.bottomAnchor constant:10.0],
+        [self.givenField.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
+        [self.givenField.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
+        [random.topAnchor constraintEqualToAnchor:self.givenField.bottomAnchor constant:14.0],
+        [random.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
+        [random.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
+        [next.topAnchor constraintEqualToAnchor:random.bottomAnchor constant:10.0],
+        [next.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
+        [next.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
+        [close.topAnchor constraintEqualToAnchor:next.bottomAnchor constant:8.0],
+        [close.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+        [close.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0]
+    ]];
+}
+
+- (void)randomName {
+    NSString *family = [NSString stringWithFormat:@"%@ %@", FBQNRandom(FBQNSurnames()), FBQNRandom(FBQNMiddles())];
+    self.familyField.text = family;
+    self.givenField.text = FBQNRandom(FBQNGivenNames());
+}
+
+- (void)continueToStepOne {
+    NSString *family = [self.familyField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *given = [self.givenField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    if (family.length == 0 || given.length == 0) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Thiếu thông tin"
+                                                                       message:@"Vui lòng nhập đầy đủ họ và tên trước khi tiếp tục."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    [self.view endEditing:YES];
+    FBQNStepOneViewController *step = [[FBQNStepOneViewController alloc] init];
+    step.fullName = [NSString stringWithFormat:@"%@ %@", family, given];
+    [self.navigationController pushViewController:step animated:YES];
+}
+
+- (void)closePanel {
+    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Floating entry point
+
+static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.floating";
+static __weak UIWindow *FBQNAttachedWindow = nil;
+
+static UIViewController *FBQNTopController(UIViewController *controller) {
+    if (!controller) return nil;
+    if (controller.presentedViewController) return FBQNTopController(controller.presentedViewController);
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        return FBQNTopController(((UINavigationController *)controller).visibleViewController);
+    }
+    if ([controller isKindOfClass:UITabBarController.class]) {
+        return FBQNTopController(((UITabBarController *)controller).selectedViewController);
+    }
+    return controller;
+}
+
+static UIWindow *FBQNKeyWindow(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (window.isKeyWindow) return window;
+            }
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return app.keyWindow;
+#pragma clang diagnostic pop
+}
+
+static void FBQNOpenPanel(void) {
+    UIWindow *window = FBQNKeyWindow();
+    UIViewController *top = FBQNTopController(window.rootViewController);
+    if (!top || top.isBeingPresented || top.isBeingDismissed) return;
+
+    FBQNPanelController *panel = [[FBQNPanelController alloc] init];
+    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:panel];
+    navigation.navigationBarHidden = YES;
+    navigation.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    navigation.view.backgroundColor = UIColor.clearColor;
+    [top presentViewController:navigation animated:YES completion:nil];
+}
+
+static void FBQNInstallFloatingButton(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return;
+    UIWindow *window = FBQNKeyWindow();
+    if (!window) return;
+
+    for (UIView *view in window.subviews) {
+        if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return;
+    }
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.accessibilityIdentifier = FBQNButtonIdentifier;
+    button.frame = CGRectMake(window.bounds.size.width - 66.0, window.bounds.size.height * 0.56, 54.0, 54.0);
+    button.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin;
+    button.backgroundColor = [UIColor colorWithRed:0.10 green:0.39 blue:0.88 alpha:0.96];
+    button.layer.cornerRadius = 27.0;
+    button.layer.borderWidth = 1.0;
+    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.75].CGColor;
+    [button setTitle:@"FN" forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+    [button addTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
+    [button addTarget:[FBQNActionProxy shared] action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[FBQNActionProxy shared] action:@selector(moveButton:)];
+    pan.cancelsTouchesInView = NO;
+    [button addGestureRecognizer:pan];
+
+    [window addSubview:button];
+    FBQNAttachedWindow = window;
+}
+
+@interface FBQNActionProxy : NSObject
++ (instancetype)shared;
+- (void)open;
+- (void)moveButton:(UIPanGestureRecognizer *)gesture;
+@end
+
+@implementation FBQNActionProxy
++ (instancetype)shared {
+    static FBQNActionProxy *proxy;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ proxy = [FBQNActionProxy new]; });
+    return proxy;
+}
+- (void)open { FBQNOpenPanel(); }
+- (void)moveButton:(UIPanGestureRecognizer *)gesture {
+    UIView *view = gesture.view;
+    UIView *superview = view.superview;
+    if (!view || !superview) return;
+    CGPoint translation = [gesture translationInView:superview];
+    view.center = CGPointMake(view.center.x + translation.x, view.center.y + translation.y);
+    [gesture setTranslation:CGPointZero inView:superview];
+    CGFloat halfW = CGRectGetWidth(view.bounds) / 2.0;
+    CGFloat halfH = CGRectGetHeight(view.bounds) / 2.0;
+    CGFloat x = MIN(MAX(view.center.x, halfW + 6.0), CGRectGetWidth(superview.bounds) - halfW - 6.0);
+    CGFloat y = MIN(MAX(view.center.y, halfH + 50.0), CGRectGetHeight(superview.bounds) - halfH - 50.0);
+    view.center = CGPointMake(x, y);
+}
+@end
+
+%ctor {
+    @autoreleasepool {
+        if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                              object:nil
+                                                               queue:NSOperationQueue.mainQueue
+                                                          usingBlock:^(__unused NSNotification *note) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    FBQNInstallFloatingButton();
+                });
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                FBQNInstallFloatingButton();
+            });
+        });
+    }
+}
