@@ -107,7 +107,6 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
     field.borderStyle = UITextBorderStyleRoundedRect;
     field.autocapitalizationType = UITextAutocapitalizationTypeWords;
     field.autocorrectionType = UITextAutocorrectionTypeNo;
-    field.clearButtonMode = UITextFieldViewModeWhileEditing;
     field.backgroundColor = [UIColor secondarySystemBackgroundColor];
     field.textColor = [UIColor labelColor];
     field.font = [UIFont systemFontOfSize:16.0];
