@@ -277,6 +277,12 @@ static void FBQNOpenPanel(void) {
     [top presentViewController:navigation animated:YES completion:nil];
 }
 
+@interface FBQNActionProxy : NSObject
++ (instancetype)shared;
+- (void)open;
+- (void)moveButton:(UIPanGestureRecognizer *)gesture;
+@end
+
 static void FBQNInstallFloatingButton(void) {
     if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return;
     UIWindow *window = FBQNKeyWindow();
@@ -297,7 +303,6 @@ static void FBQNInstallFloatingButton(void) {
     [button setTitle:@"FN" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
-    [button addTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
     [button addTarget:[FBQNActionProxy shared] action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[FBQNActionProxy shared] action:@selector(moveButton:)];
@@ -307,12 +312,6 @@ static void FBQNInstallFloatingButton(void) {
     [window addSubview:button];
     FBQNAttachedWindow = window;
 }
-
-@interface FBQNActionProxy : NSObject
-+ (instancetype)shared;
-- (void)open;
-- (void)moveButton:(UIPanGestureRecognizer *)gesture;
-@end
 
 @implementation FBQNActionProxy
 + (instancetype)shared {
