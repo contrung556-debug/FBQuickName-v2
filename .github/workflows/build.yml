@@ -1,0 +1,36 @@
+name: Build rootless deb
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install ldid dpkg
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build Debian package
+        run: |
+          export THEOS="$HOME/theos"
+          make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+
+      - name: Upload deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FBQuickName-rootless-deb
+          path: packages/*.deb
+          if-no-files-found: error
+          retention-days: 14
