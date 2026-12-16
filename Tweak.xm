@@ -512,29 +512,61 @@ static BOOL FBQNControlHasTouchUpAction(UIControl *control) {
     return NO;
 }
 
-// Thử cả gesture lẫn UIControl (chữ "Tiếp" nằm trong FoATextKitView là một UIControl)
-static BOOL FBQNFireActionsInTree(UIView *view, NSInteger depth) {
-    if (FBQNFireTapRecognizers(view)) return YES;
-    if ([view isKindOfClass:UIControl.class] && ![view isKindOfClass:UITextField.class]) {
-        UIControl *control = (UIControl *)view;
-        if (control.enabled && FBQNControlHasTouchUpAction(control)) {
-            [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+// Đặt trạng thái Ended cho tap gesture để handler nào kiểm tra state vẫn chạy đúng
+static BOOL FBQNSetGestureEnded(UIView *view) {
+    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
+        if (!FBQNGestureLooksLikeTap(gesture)) continue;
+        __block BOOL hasTarget = NO;
+        FBQNEnumerateGestureTargets(gesture, ^(__unused id target, __unused SEL action) { hasTarget = YES; });
+        if (!hasTarget) continue;
+        @try {
+            [gesture setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"];
             return YES;
-        }
-    }
-    if (depth <= 0) return NO;
-    for (UIView *sub in view.subviews) {
-        if (FBQNFireActionsInTree(sub, depth - 1)) return YES;
+        } @catch (__unused NSException *e) {}
     }
     return NO;
 }
 
-static BOOL FBQNTapNextButton(UIView *button) {
-    if ([button accessibilityActivate]) return YES;
-    if (FBQNFireActionsInTree(button, 4)) return YES;
+static BOOL FBQNFireControl(UIView *view) {
+    if (![view isKindOfClass:UIControl.class] || [view isKindOfClass:UITextField.class]) return NO;
+    UIControl *control = (UIControl *)view;
+    if (!control.enabled || !FBQNControlHasTouchUpAction(control)) return NO;
+    [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+    return YES;
+}
+
+typedef BOOL (^FBQNViewAction)(UIView *view);
+
+static BOOL FBQNWalkTree(UIView *view, NSInteger depth, FBQNViewAction action) {
+    if (action(view)) return YES;
+    if (depth <= 0) return NO;
+    for (UIView *sub in view.subviews) {
+        if (FBQNWalkTree(sub, depth - 1, action)) return YES;
+    }
+    return NO;
+}
+
+// Nút, các view con của nó, rồi tới 3 lớp view cha
+static BOOL FBQNWalkTreeAndParents(UIView *button, FBQNViewAction action) {
+    if (FBQNWalkTree(button, 4, action)) return YES;
     UIView *parent = button.superview;
     for (NSInteger i = 0; i < 3 && parent; i++, parent = parent.superview) {
-        if (FBQNFireActionsInTree(parent, 0)) return YES;
+        if (action(parent)) return YES;
+    }
+    return NO;
+}
+
+// Giả lập bấm phím Return trên ô "Tên" (nhiều form gửi luôn khi bấm Return)
+static BOOL FBQNReturnKeyOnGivenField(void) {
+    NSMutableArray<UITextField *> *fields = [NSMutableArray array];
+    FBQNCollectTextFields(FBQNKeyWindow(), fields);
+    for (UITextField *field in fields) {
+        if (!FBQNLabelsLookLikeGiven(FBQNFieldLabels(field))) continue;
+        id<UITextFieldDelegate> delegate = field.delegate;
+        if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
+            [delegate textFieldShouldReturn:field];
+            return YES;
+        }
     }
     return NO;
 }
@@ -596,22 +628,55 @@ static NSString *FBQNDiagnostics(UIView *button) {
     return out;
 }
 
+static void FBQNReportNextFailure(UIView *button, NSString *log) {
+    UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n%@", log ?: @"", FBQNDiagnostics(button)];
+    UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
+    if (!top) return;
+    NSString *message = [NSString stringWithFormat:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé.\n\n%@\nThông tin chẩn đoán đã được sao chép vào clipboard, bạn dán gửi mình để mình chỉnh lại.", log ?: @""];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đã điền xong"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
+// Thử từng cách; sau mỗi cách kiểm tra nút cũ còn trên màn hình không.
+// Nút đã rời khỏi window nghĩa là Facebook đã chuyển sang bước tiếp theo.
+static void FBQNRunAttempts(UIView *button, NSArray<NSString *> *names, NSArray<FBQNViewAction> *actions,
+                            NSUInteger index, NSMutableString *log) {
+    if (!button.window) return;
+    if (index >= actions.count) {
+        FBQNReportNextFailure(button, log);
+        return;
+    }
+    BOOL ran = actions[index](button);
+    [log appendFormat:@"- %@: %@\n", names[index], ran ? @"đã chạy nhưng màn hình không đổi" : @"không áp dụng được"];
+    double delay = ran ? 1.0 : 0.05;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        FBQNRunAttempts(button, names, actions, index + 1, log);
+    });
+}
+
 static void FBQNAutoContinue(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         // Hạ bàn phím để Facebook chốt giá trị các ô vừa nhập
         [FBQNKeyWindow() endEditing:YES];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *button = FBQNFindViewWithLabels(FBQNKeyWindow(), @[@"tiep", @"tiep tuc", @"next", @"continue"]);
-            if (button && FBQNTapNextButton(button)) return;
-
-            UIPasteboard.generalPasteboard.string = FBQNDiagnostics(button);
-            UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
-            if (!top) return;
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đã điền xong"
-                                                                           message:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé. Thông tin chẩn đoán đã được sao chép vào clipboard, bạn dán gửi mình để mình chỉnh lại."
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
-            [top presentViewController:alert animated:YES completion:nil];
+            if (!button) {
+                FBQNReportNextFailure(nil, @"- không tìm thấy view có nhãn Tiếp/Next\n");
+                return;
+            }
+            NSArray<NSString *> *names = @[@"accessibilityActivate", @"gesture (đặt state)", @"gesture (gọi action)",
+                                           @"UIControl", @"phím Return"];
+            NSArray<FBQNViewAction> *actions = @[
+                ^BOOL(UIView *v) { return [v accessibilityActivate]; },
+                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNSetGestureEnded(x); }); },
+                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNFireTapRecognizers(x); }); },
+                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNFireControl(x); }); },
+                ^BOOL(__unused UIView *v) { return FBQNReturnKeyOnGivenField(); }
+            ];
+            FBQNRunAttempts(button, names, actions, 0, [NSMutableString string]);
         });
     });
 }
