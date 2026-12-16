@@ -1,4 +1,4 @@
-// FBQuickTweak v3
+// FBQuickTweak v3.1
 // Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -61,8 +61,15 @@ static double CfgMax(void)      { return [Defs() doubleForKey:@"fbq.max"]; }
 static double CfgChance(void)   { return [Defs() doubleForKey:@"fbq.chance"]; }
 static NSInteger CfgLimit(void) { return [Defs() integerForKey:@"fbq.limit"]; }
 
+// Cache formatter + locale cố định để không bị đổi theo lịch/ngôn ngữ máy
 static NSString *TodayKey(void) {
-    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyyMMdd";
+    static NSDateFormatter *f; static dispatch_once_t t;
+    dispatch_once(&t, ^{
+        f = [NSDateFormatter new];
+        f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        f.calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        f.dateFormat = @"yyyyMMdd";
+    });
     return [f stringFromDate:NSDate.date];
 }
 static NSInteger LikesToday(void) {
@@ -272,21 +279,30 @@ static BOOL IsAddFriendLabel(NSString *label) {
     return NO;
 }
 
+// Hỗ trợ: "N bạn chung", "N người bạn chung", "N mutual friend(s)"
 static NSInteger ExtractMutualFromString(NSString *s) {
     if (!s.length) return -1;
     NSString *n = Norm(s);
-    NSRegularExpression *re = [NSRegularExpression
-        regularExpressionWithPattern:@"(\\d+)\\s*(bạn chung|mutual\\s*friend)"
-                             options:NSRegularExpressionCaseInsensitive
-                               error:nil];
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression
+            regularExpressionWithPattern:@"(\\d+)\\s*(người\\s*)?(bạn chung|mutual\\s*friend)"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+    });
     NSTextCheckingResult *m = [re firstMatchInString:n options:0 range:NSMakeRange(0, n.length)];
     if (!m || m.numberOfRanges < 2) return -1;
     NSString *numStr = [n substringWithRange:[m rangeAtIndex:1]];
     return numStr.integerValue;
 }
 
-static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, int depth) {
+// visited: tránh duyệt một đối tượng nhiều lần (accessibilityElements + subviews)
+static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, NSHashTable *visited, int depth) {
     if (!obj || depth > 25) return;
+    if ([visited containsObject:obj]) return;
+    [visited addObject:obj];
+
     if ([obj respondsToSelector:@selector(accessibilityLabel)]) {
         NSString *l = [obj accessibilityLabel];
         if (l.length) [out addObject:l];
@@ -297,11 +313,11 @@ static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, int dept
     }
     if ([obj respondsToSelector:@selector(accessibilityElements)]) {
         NSArray *elems = [obj accessibilityElements];
-        for (id el in elems) CollectStringsDeep(el, out, depth + 1);
+        for (id el in elems) CollectStringsDeep(el, out, visited, depth + 1);
     }
     if ([obj isKindOfClass:UIView.class]) {
         for (UIView *sub in ((UIView *)obj).subviews) {
-            CollectStringsDeep(sub, out, depth + 1);
+            CollectStringsDeep(sub, out, visited, depth + 1);
         }
     }
 }
@@ -329,7 +345,8 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     UIView *container = FindFriendCellContainer(btn, win);
     if (!container) return 0;
     NSMutableArray<NSString *> *texts = [NSMutableArray array];
-    CollectStringsDeep(container, texts, 0);
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    CollectStringsDeep(container, texts, visited, 0);
     NSInteger best = 0;
     for (NSString *t in texts) {
         NSInteger c = ExtractMutualFromString(t);
@@ -382,9 +399,16 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
         } else if (self.groupButton.superview) {
             [self.groupButton removeFromSuperview];
         }
-        HideSponsored(w, [Defs() boolForKey:@"fbq.hide"]);
         [self applySpeed:w];
     }];
+
+    // Quét ẩn bài tài trợ nhanh hơn (0.25s) để giảm nháy khi cell được tái sử dụng
+    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+        if (![Defs() boolForKey:@"fbq.hide"]) return;
+        UIWindow *w = HostWindow(); if (!w) return;
+        HideSponsored(w, YES);
+    }];
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self toast:[NSString stringWithFormat:@"Profile: %@", FBQCurrentProfile()]];
     });
@@ -544,19 +568,26 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
         @[@"Chờ tối đa (giây)",    [NSString stringWithFormat:@"%g", CfgMax()]],
         @[@"Xác suất Like (%)",    [NSString stringWithFormat:@"%g", CfgChance()]],
         @[@"Giới hạn Like/ngày",   [NSString stringWithFormat:@"%ld", (long)CfgLimit()]],
+        @[@"Giới hạn kết bạn/ngày", [NSString stringWithFormat:@"%ld", (long)[Defs() integerForKey:@"fbq.flimit"]]],
+        @[@"Giới hạn tham gia nhóm/ngày", [NSString stringWithFormat:@"%ld", (long)[Defs() integerForKey:@"fbq.glimit"]]],
     ];
     for (NSArray *f in fields) {
         [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.placeholder = f[0]; tf.text = f[1]; tf.keyboardType = UIKeyboardTypeDecimalPad;
         }];
     }
+    __weak UIAlertController *wa = a;
     [a addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        double mn = MAX(1.0, a.textFields[0].text.doubleValue);
-        double mx = MAX(mn + 0.5, a.textFields[1].text.doubleValue);
-        double ch = MIN(100.0, MAX(0.0, a.textFields[2].text.doubleValue));
-        NSInteger lim = MIN(500, MAX(0, a.textFields[3].text.integerValue));
+        UIAlertController *s = wa; if (!s) return;
+        double mn = MAX(1.0, s.textFields[0].text.doubleValue);
+        double mx = MAX(mn + 0.5, s.textFields[1].text.doubleValue);
+        double ch = MIN(100.0, MAX(0.0, s.textFields[2].text.doubleValue));
+        NSInteger lim = MIN(500, MAX(0, s.textFields[3].text.integerValue));
+        NSInteger fl = MIN(200, MAX(0, s.textFields[4].text.integerValue));
+        NSInteger gl = MIN(200, MAX(0, s.textFields[5].text.integerValue));
         [Defs() setDouble:mn forKey:@"fbq.min"]; [Defs() setDouble:mx forKey:@"fbq.max"];
         [Defs() setDouble:ch forKey:@"fbq.chance"]; [Defs() setInteger:lim forKey:@"fbq.limit"];
+        [Defs() setInteger:fl forKey:@"fbq.flimit"]; [Defs() setInteger:gl forKey:@"fbq.glimit"];
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
     [TopVC() presentViewController:a animated:YES completion:nil];
@@ -607,9 +638,11 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Tạo profile mới" message:@"Chỉ dùng chữ thường, số, _ và -"
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"vd: acc2"; }];
+    __weak UIAlertController *wa = a;
     [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"Tạo" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *n = FBQSanitizeProfileName(a.textFields[0].text);
+        UIAlertController *s = wa; if (!s) return;
+        NSString *n = FBQSanitizeProfileName(s.textFields[0].text);
         if (!n || !FBQCreateProfile(n)) { [self toast:@"Tên không hợp lệ"]; return; }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self confirmSwitch:n]; });
     }]];
@@ -715,9 +748,11 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
         tf.keyboardType = UIKeyboardTypeNumberPad;
     }];
 
+    __weak UIAlertController *wa = a;
     [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"Bắt đầu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
-        NSInteger want = a.textFields.firstObject.text.integerValue;
+        UIAlertController *s = wa; if (!s) return;
+        NSInteger want = s.textFields.firstObject.text.integerValue;
         if (want <= 0) {
             [self toast:@"Số lượng phải lớn hơn 0"];
             return;
@@ -780,7 +815,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
         NSInteger ma = [a[@"mutual"] integerValue];
         NSInteger mb = [b[@"mutual"] integerValue];
         if (ma != mb) return (ma > mb) ? NSOrderedAscending : NSOrderedDescending;
-        return [[a[@"y"] compare:b[@"y"]]];
+        return [a[@"y"] compare:b[@"y"]];
     }];
 
     NSDictionary *pick = candidates.firstObject;
@@ -809,7 +844,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     NSInteger mutual = [pick[@"mutual"] integerValue];
     [self.triedFriendKeys addObject:key];
 
-    NSString *before = best.accessibilityLabel;
+    NSString *before = best.accessibilityLabel ?: @"";
     BOOL ok = [best accessibilityActivate];
     if (!ok && [best isKindOfClass:UIControl.class]) {
         [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -862,7 +897,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     }
     if (!best) { [self toast:notFound]; return; }
 
-    NSString *before = best.accessibilityLabel;
+    NSString *before = best.accessibilityLabel ?: @"";
     BOOL ok = [best accessibilityActivate];
     if (!ok && [best isKindOfClass:UIControl.class])
         [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -902,14 +937,14 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     }
     if (!best) { [self toast:@"Không thấy nút Thích"]; return; }
 
-    NSString *before = best.accessibilityLabel;
+    NSString *before = best.accessibilityLabel ?: @"";
     BOOL ok = [best accessibilityActivate];
     if (!ok && [best isKindOfClass:UIControl.class])
         [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         BOOL changed = ![before isEqualToString:best.accessibilityLabel ?: @""] ||
-                       (best.accessibilityTraits & UIAccessibilityTraitSelected);
+                       ((best.accessibilityTraits & UIAccessibilityTraitSelected) != 0);
         if (changed) {
             BumpLikes();
             [self toast:[NSString stringWithFormat:@"Đã Like ✓ (%ld/%ld)", (long)LikesToday(), (long)CfgLimit()]];
