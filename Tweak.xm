@@ -1,1170 +1,893 @@
+// FBQuickTweak v3
+// Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
+#import <AVFoundation/AVFoundation.h>
+#import "Profiles.h"
 
-#pragma mark - Vietnamese name data
+static double Rand01(void) { return arc4random_uniform(10000) / 10000.0; }
 
-static NSArray<NSString *> *FBQNSurnames(void) {
-    return @[@"Nguyễn", @"Trần", @"Lê", @"Phạm", @"Hoàng", @"Huỳnh", @"Phan", @"Vũ", @"Võ", @"Đặng",
-             @"Bùi", @"Đỗ", @"Hồ", @"Ngô", @"Dương", @"Lý", @"Đào", @"Đinh", @"Trịnh", @"Mai",
-             @"Cao", @"Tạ", @"Lâm", @"Châu", @"Tô", @"Chu", @"Quách", @"Hà", @"Tăng", @"Thái",
-             @"Kiều", @"La", @"Lưu", @"Mạc", @"Triệu", @"Từ", @"Vương", @"Tôn", @"Phùng"];
+#pragma mark - Cài đặt
+
+static NSUserDefaults *Defs(void) { return NSUserDefaults.standardUserDefaults; }
+static double CfgMin(void)      { return [Defs() doubleForKey:@"fbq.min"]; }
+static double CfgMax(void)      { return [Defs() doubleForKey:@"fbq.max"]; }
+static double CfgChance(void)   { return [Defs() doubleForKey:@"fbq.chance"]; }
+static NSInteger CfgLimit(void) { return [Defs() integerForKey:@"fbq.limit"]; }
+
+static NSString *TodayKey(void) {
+    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyyMMdd";
+    return [f stringFromDate:NSDate.date];
 }
-
-static NSArray<NSString *> *FBQNMaleMiddles(void) {
-    return @[@"Văn", @"Hữu", @"Đức", @"Quốc", @"Gia", @"Minh", @"Tuấn", @"Trọng", @"Đình", @"Công",
-             @"Thành", @"Tấn", @"Đăng", @"Mạnh", @"Hải", @"Trung", @"Chí", @"Tường", @"Nhật", @"Thiên",
-             @"Khánh", @"Phúc", @"Xuân"];
-}
-
-static NSArray<NSString *> *FBQNFemaleMiddles(void) {
-    return @[@"Thị", @"Ngọc", @"Thanh", @"Kim", @"Mỹ", @"Diệu", @"Thùy", @"Phương", @"Quỳnh", @"Bảo",
-             @"Gia", @"Khánh", @"Hoàng"];
-}
-
-static NSArray<NSString *> *FBQNMaleGivenNames(void) {
-    return @[@"An", @"Bình", @"Bảo", @"Dũng", @"Duy", @"Đạt", @"Đức", @"Hải", @"Hiếu", @"Hoàng",
-             @"Hùng", @"Huy", @"Khang", @"Khánh", @"Khoa", @"Kiên", @"Long", @"Minh", @"Nam", @"Phong",
-             @"Phúc", @"Quân", @"Quang", @"Sơn", @"Thành", @"Thiện", @"Thịnh", @"Trí", @"Trung", @"Tuấn", @"Tú"];
-}
-
-static NSArray<NSString *> *FBQNFemaleGivenNames(void) {
-    return @[@"An", @"Anh", @"Châu", @"Giang", @"Hà", @"Lan", @"Linh", @"My", @"Ngân", @"Ngọc",
-             @"Nhi", @"Nhiên", @"Phương", @"Quỳnh", @"Tâm", @"Thảo", @"Thu", @"Trang", @"Vy", @"Yến"];
-}
-
-static NSString *FBQNRandom(NSArray<NSString *> *items) {
-    if (items.count == 0) return @"";
-    return items[arc4random_uniform((uint32_t)items.count)];
-}
-
-static NSString *FBQNNormalize(NSString *text) {
-    NSString *trimmed = [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    return [trimmed stringByReplacingOccurrencesOfString:@"\\s+" withString:@" "
-                                                 options:NSRegularExpressionSearch
-                                                   range:NSMakeRange(0, trimmed.length)];
-}
-
-// Khai báo trước
-static BOOL FBQNFillFacebookFields(NSString *family, NSString *given);
-static void FBQNShowFillFailure(NSString *family, NSString *given);
-static void FBQNAutoContinue(void);
-
-static BOOL FBQNChainedBirthDateFlow = NO;
-static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.floating";
-
-@class FBQNPanelController;
-
-@interface FBQNStepOneViewController : UIViewController
-@property (nonatomic, copy) NSString *fullName;
-@property (nonatomic, copy) NSString *familyName;
-@property (nonatomic, copy) NSString *givenName;
-@end
-
-@interface FBQNPanelController : UIViewController
-@property (nonatomic, strong) UITextField *familyField;
-@property (nonatomic, strong) UITextField *givenField;
-@property (nonatomic, strong) NSLayoutConstraint *cardCenterY;
-@end
-
-#pragma mark - Step 1
-
-@implementation FBQNStepOneViewController
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-
-    UILabel *heading = [[UILabel alloc] init];
-    heading.translatesAutoresizingMaskIntoConstraints = NO;
-    heading.text = @"Bước 1";
-    heading.font = [UIFont boldSystemFontOfSize:25.0];
-    heading.textColor = [UIColor labelColor];
-    [self.view addSubview:heading];
-
-    UILabel *caption = [[UILabel alloc] init];
-    caption.translatesAutoresizingMaskIntoConstraints = NO;
-    caption.text = @"Họ tên đã nhập";
-    caption.font = [UIFont systemFontOfSize:15.0];
-    caption.textColor = [UIColor secondaryLabelColor];
-    [self.view addSubview:caption];
-
-    UILabel *nameLabel = [[UILabel alloc] init];
-    nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    nameLabel.text = self.fullName ?: @"";
-    nameLabel.numberOfLines = 0;
-    nameLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
-    nameLabel.textColor = [UIColor labelColor];
-    [self.view addSubview:nameLabel];
-
-    UIButton *fill = [UIButton buttonWithType:UIButtonTypeSystem];
-    fill.translatesAutoresizingMaskIntoConstraints = NO;
-    fill.backgroundColor = [UIColor systemGreenColor];
-    fill.layer.cornerRadius = 11.0;
-    fill.clipsToBounds = YES;
-    [fill setTitle:@"ĐIỀN VÀO FACEBOOK" forState:UIControlStateNormal];
-    [fill setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    fill.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-    [fill addTarget:self action:@selector(fillIntoFacebook) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:fill];
-
-    UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
-    back.translatesAutoresizingMaskIntoConstraints = NO;
-    [back setTitle:@"QUAY LẠI" forState:UIControlStateNormal];
-    back.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-    [back addTarget:self action:@selector(closeStep) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:back];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [heading.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:30.0],
-        [heading.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:24.0],
-        [caption.topAnchor constraintEqualToAnchor:heading.bottomAnchor constant:28.0],
-        [caption.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
-        [nameLabel.topAnchor constraintEqualToAnchor:caption.bottomAnchor constant:10.0],
-        [nameLabel.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
-        [nameLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24.0],
-        [fill.topAnchor constraintEqualToAnchor:nameLabel.bottomAnchor constant:28.0],
-        [fill.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
-        [fill.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24.0],
-        [fill.heightAnchor constraintEqualToConstant:46.0],
-        [back.topAnchor constraintEqualToAnchor:fill.bottomAnchor constant:14.0],
-        [back.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor]
-    ]];
-}
-
-- (void)closeStep {
-    [self.navigationController popViewControllerAnimated:YES];
-}
-
-- (void)fillIntoFacebook {
-    NSString *family = self.familyName ?: @"";
-    NSString *given = self.givenName ?: @"";
-    FBQNChainedBirthDateFlow = YES;
-    [self.navigationController dismissViewControllerAnimated:YES completion:^{
-        if (FBQNFillFacebookFields(family, given)) {
-            FBQNAutoContinue();
-        } else {
-            FBQNChainedBirthDateFlow = NO;
-            FBQNShowFillFailure(family, given);
-        }
-    }];
-}
-
-@end
-
-#pragma mark - Name panel
-
-@implementation FBQNPanelController
-
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-}
-
-- (UITextField *)fieldWithPlaceholder:(NSString *)placeholder {
-    UITextField *field = [[UITextField alloc] init];
-    field.translatesAutoresizingMaskIntoConstraints = NO;
-    field.placeholder = placeholder;
-    field.borderStyle = UITextBorderStyleRoundedRect;
-    field.autocapitalizationType = UITextAutocapitalizationTypeWords;
-    field.autocorrectionType = UITextAutocorrectionTypeNo;
-    field.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    field.textColor = [UIColor labelColor];
-    field.font = [UIFont systemFontOfSize:16.0];
-    [field.heightAnchor constraintEqualToConstant:46.0].active = YES;
-    return field;
-}
-
-- (UIButton *)buttonWithTitle:(NSString *)title color:(UIColor *)color action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.backgroundColor = color;
-    button.layer.cornerRadius = 11.0;
-    button.clipsToBounds = YES;
-    [button setTitle:title forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [button.heightAnchor constraintEqualToConstant:46.0].active = YES;
-    return button;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.48];
-
-    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideKeyboard)];
-    dismissTap.cancelsTouchesInView = NO;
-    [self.view addGestureRecognizer:dismissTap];
-
-    UIView *card = [[UIView alloc] init];
-    card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor systemBackgroundColor];
-    card.layer.cornerRadius = 20.0;
-    card.layer.shadowColor = UIColor.blackColor.CGColor;
-    card.layer.shadowOpacity = 0.20;
-    card.layer.shadowRadius = 18.0;
-    card.layer.shadowOffset = CGSizeMake(0.0, 8.0);
-    [self.view addSubview:card];
-
-    UILabel *title = [[UILabel alloc] init];
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = @"FBQuickName";
-    title.font = [UIFont boldSystemFontOfSize:22.0];
-    title.textColor = [UIColor labelColor];
-    [card addSubview:title];
-
-    UILabel *subtitle = [[UILabel alloc] init];
-    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
-    subtitle.text = @"Nhập họ tên hoặc tạo tên ngẫu nhiên";
-    subtitle.font = [UIFont systemFontOfSize:13.0];
-    subtitle.textColor = [UIColor secondaryLabelColor];
-    [card addSubview:subtitle];
-
-    self.familyField = [self fieldWithPlaceholder:@"Họ và tên đệm"];
-    self.givenField = [self fieldWithPlaceholder:@"Tên"];
-    [card addSubview:self.familyField];
-    [card addSubview:self.givenField];
-
-    UIButton *random = [self buttonWithTitle:@"RANDOM TÊN" color:[UIColor systemIndigoColor] action:@selector(randomName)];
-    UIButton *next = [self buttonWithTitle:@"TIẾP" color:[UIColor systemBlueColor] action:@selector(continueToStepOne)];
-    [card addSubview:random];
-    [card addSubview:next];
-
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.translatesAutoresizingMaskIntoConstraints = NO;
-    [close setTitle:@"ĐÓNG" forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    [close addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:close];
-
-    self.cardCenterY = [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        self.cardCenterY,
-        [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:22.0],
-        [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-22.0],
-        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:22.0],
-        [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
-        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:5.0],
-        [subtitle.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
-        [self.familyField.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor constant:20.0],
-        [self.familyField.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20.0],
-        [self.familyField.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20.0],
-        [self.givenField.topAnchor constraintEqualToAnchor:self.familyField.bottomAnchor constant:10.0],
-        [self.givenField.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
-        [self.givenField.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
-        [random.topAnchor constraintEqualToAnchor:self.givenField.bottomAnchor constant:14.0],
-        [random.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
-        [random.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
-        [next.topAnchor constraintEqualToAnchor:random.bottomAnchor constant:10.0],
-        [next.leadingAnchor constraintEqualToAnchor:self.familyField.leadingAnchor],
-        [next.trailingAnchor constraintEqualToAnchor:self.familyField.trailingAnchor],
-        [close.topAnchor constraintEqualToAnchor:next.bottomAnchor constant:8.0],
-        [close.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
-        [close.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0]
-    ]];
-
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(keyboardWillChange:)
-                                                 name:UIKeyboardWillChangeFrameNotification
-                                               object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(keyboardWillHide:)
-                                                 name:UIKeyboardWillHideNotification
-                                               object:nil];
-}
-
-- (void)hideKeyboard {
-    [self.view endEditing:YES];
-}
-
-- (void)keyboardWillChange:(NSNotification *)note {
-    CGRect kb = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGFloat overlap = CGRectGetHeight(self.view.bounds) - [self.view convertRect:kb fromView:nil].origin.y;
-    self.cardCenterY.constant = -MIN(MAX(overlap / 2.0, 0.0), 160.0);
-    [UIView animateWithDuration:0.25 animations:^{ [self.view layoutIfNeeded]; }];
-}
-
-- (void)keyboardWillHide:(NSNotification *)note {
-    self.cardCenterY.constant = 0.0;
-    [UIView animateWithDuration:0.25 animations:^{ [self.view layoutIfNeeded]; }];
-}
-
-- (void)randomName {
-    BOOL female = arc4random_uniform(2) == 0;
-    NSString *middle = FBQNRandom(female ? FBQNFemaleMiddles() : FBQNMaleMiddles());
-    NSString *given = FBQNRandom(female ? FBQNFemaleGivenNames() : FBQNMaleGivenNames());
-    self.familyField.text = [NSString stringWithFormat:@"%@ %@", FBQNRandom(FBQNSurnames()), middle];
-    self.givenField.text = given;
-}
-
-- (void)continueToStepOne {
-    NSString *family = FBQNNormalize(self.familyField.text);
-    NSString *given = FBQNNormalize(self.givenField.text);
-    if (family.length == 0 || given.length == 0) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Thiếu thông tin"
-                                                                       message:@"Vui lòng nhập đầy đủ họ và tên trước khi tiếp tục."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
+static NSInteger LikesToday(void) {
+    if (![[Defs() stringForKey:@"fbq.day"] isEqualToString:TodayKey()]) {
+        [Defs() setObject:TodayKey() forKey:@"fbq.day"]; [Defs() setInteger:0 forKey:@"fbq.likes"];
     }
-
-    [self.view endEditing:YES];
-    FBQNStepOneViewController *step = [[FBQNStepOneViewController alloc] init];
-    step.familyName = family;
-    step.givenName = given;
-    step.fullName = [NSString stringWithFormat:@"%@ %@", family, given];
-    [self.navigationController pushViewController:step animated:YES];
+    return [Defs() integerForKey:@"fbq.likes"];
 }
+static void BumpLikes(void)  { [Defs() setInteger:LikesToday() + 1 forKey:@"fbq.likes"]; }
+static void ResetLikes(void) { [Defs() setInteger:0 forKey:@"fbq.likes"]; }
 
-- (void)closePanel {
-    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
-}
-
-@end
-
-#pragma mark - Window helpers
-
-static UIViewController *FBQNTopController(UIViewController *controller) {
-    if (!controller) return nil;
-    if (controller.presentedViewController) return FBQNTopController(controller.presentedViewController);
-    if ([controller isKindOfClass:UINavigationController.class]) {
-        return FBQNTopController(((UINavigationController *)controller).visibleViewController);
+static NSInteger CfgFriendLimit(void) { return [Defs() integerForKey:@"fbq.flimit"]; }
+static NSInteger FriendsToday(void) {
+    if (![[Defs() stringForKey:@"fbq.fday"] isEqualToString:TodayKey()]) {
+        [Defs() setObject:TodayKey() forKey:@"fbq.fday"]; [Defs() setInteger:0 forKey:@"fbq.friends"];
     }
-    if ([controller isKindOfClass:UITabBarController.class]) {
-        return FBQNTopController(((UITabBarController *)controller).selectedViewController);
-    }
-    return controller;
+    return [Defs() integerForKey:@"fbq.friends"];
 }
+static void BumpFriends(void) { [Defs() setInteger:FriendsToday() + 1 forKey:@"fbq.friends"]; }
 
-static UIWindow *FBQNKeyWindow(void) {
-    UIApplication *app = UIApplication.sharedApplication;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in app.connectedScenes) {
-            if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-                if (window.isKeyWindow) return window;
-            }
-        }
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return app.keyWindow;
-#pragma clang diagnostic pop
-}
+#pragma mark - Helpers
 
-static NSArray<UIWindow *> *FBQNAllWindows(void) {
-    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
-    UIApplication *app = UIApplication.sharedApplication;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in app.connectedScenes) {
-            if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
-                if (!win.hidden && win.alpha > 0.01 && ![windows containsObject:win]) {
-                    [windows addObject:win];
-                }
-            }
-        }
-    }
-    UIWindow *key = FBQNKeyWindow();
-    if (key && !key.hidden && key.alpha > 0.01 && ![windows containsObject:key]) {
-        [windows addObject:key];
-    }
-    return windows;
-}
+static NSString *Norm(NSString *s) { return [[s precomposedStringWithCanonicalMapping] lowercaseString] ?: @""; }
 
-#pragma mark - Auto fill
-
-static NSString *FBQNFold(NSString *text) {
-    if (text.length == 0) return @"";
-    NSString *folded = [text stringByFoldingWithOptions:(NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch)
-                                                 locale:[NSLocale localeWithLocaleIdentifier:@"en_US"]];
-    return [folded stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-}
-
-static void FBQNCollectTextFields(UIView *view, NSMutableArray<UITextField *> *result) {
-    if (!view || view.hidden || view.alpha < 0.01) return;
-    if ([view isKindOfClass:UITextField.class]) [result addObject:(UITextField *)view];
-    for (UIView *sub in view.subviews) FBQNCollectTextFields(sub, result);
-}
-
-static NSArray<NSString *> *FBQNFieldLabels(UITextField *field) {
-    NSMutableArray<NSString *> *labels = [NSMutableArray array];
-    NSArray *raw = @[field.placeholder ?: @"",
-                     field.accessibilityLabel ?: @"",
-                     field.accessibilityIdentifier ?: @"",
-                     field.attributedPlaceholder.string ?: @""];
-    for (NSString *item in raw) {
-        NSString *folded = FBQNFold(item);
-        if (folded.length > 0) [labels addObject:folded];
-    }
-    return labels;
-}
-
-static BOOL FBQNLabelsLookLikeFamily(NSArray<NSString *> *labels) {
-    for (NSString *l in labels) {
-        if ([l isEqualToString:@"ho"] ||
-            [l containsString:@"surname"] || [l containsString:@"last name"] ||
-            [l containsString:@"family name"] || [l containsString:@"last_name"] ||
-            [l containsString:@"lastname"]) return YES;
-    }
-    return NO;
-}
-
-static BOOL FBQNLabelsLookLikeGiven(NSArray<NSString *> *labels) {
-    for (NSString *l in labels) {
-        if ([l isEqualToString:@"ten"] ||
-            [l containsString:@"first name"] || [l containsString:@"given name"] ||
-            [l containsString:@"first_name"] || [l containsString:@"firstname"]) return YES;
-    }
-    return NO;
-}
-
-static void FBQNSetText(UITextField *field, NSString *text) {
-    [field becomeFirstResponder];
-    field.text = @"";
-    [field sendActionsForControlEvents:UIControlEventEditingChanged];
-    [field insertText:text];
-    [field sendActionsForControlEvents:UIControlEventEditingChanged];
-    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidChangeNotification object:field];
-}
-
-static BOOL FBQNFillFacebookFields(NSString *family, NSString *given) {
-    UIWindow *window = FBQNKeyWindow();
-    if (!window) return NO;
-
-    NSMutableArray<UITextField *> *fields = [NSMutableArray array];
-    FBQNCollectTextFields(window, fields);
-
-    UITextField *familyField = nil;
-    UITextField *givenField = nil;
-    for (UITextField *field in fields) {
-        NSArray<NSString *> *labels = FBQNFieldLabels(field);
-        if (!familyField && FBQNLabelsLookLikeFamily(labels)) {
-            familyField = field;
-        } else if (!givenField && FBQNLabelsLookLikeGiven(labels)) {
-            givenField = field;
-        }
-    }
-
-    if (!familyField && !givenField) return NO;
-    if (familyField) FBQNSetText(familyField, family);
-    if (givenField) FBQNSetText(givenField, given);
-    return YES;
-}
-
-static void FBQNShowFillFailure(NSString *family, NSString *given) {
-    NSString *full = [NSString stringWithFormat:@"%@ %@", family, given];
-    UIPasteboard.generalPasteboard.string = full;
-
-    UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
-    if (!top) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Không tìm thấy ô nhập"
-                                                                   message:@"Hãy mở màn hình nhập họ tên của Facebook rồi thử lại. Họ tên đã được sao chép vào clipboard để bạn dán thủ công."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
-    [top presentViewController:alert animated:YES completion:nil];
-}
-
-#pragma mark - Auto continue & gesture helpers
-
-static UIView *FBQNFindViewWithLabels(UIView *root, NSArray<NSString *> *labels) {
-    if (!root || root.hidden || root.alpha < 0.01) return nil;
-    if (![root isKindOfClass:UITextField.class]) {
-        NSString *folded = FBQNFold(root.accessibilityLabel);
-        if (folded.length > 0 && [labels containsObject:folded]) return root;
-    }
-    for (UIView *sub in root.subviews) {
-        UIView *found = FBQNFindViewWithLabels(sub, labels);
-        if (found) return found;
+static UIWindow *HostWindow(void) {
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        if (sc.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) if (w.isKeyWindow) return w;
     }
     return nil;
 }
 
-static void FBQNEnumerateGestureTargets(UIGestureRecognizer *gesture, void (^block)(id target, SEL action)) {
-    NSArray *targets = nil;
-    @try { targets = [gesture valueForKey:@"targets"]; } @catch (__unused NSException *e) {}
-    for (id wrapper in targets) {
-        Ivar targetIvar = class_getInstanceVariable([wrapper class], "_target");
-        Ivar actionIvar = class_getInstanceVariable([wrapper class], "_action");
-        if (!targetIvar || !actionIvar) continue;
-        id target = object_getIvar(wrapper, targetIvar);
-        SEL action = *(SEL *)((uint8_t *)(__bridge void *)wrapper + ivar_getOffset(actionIvar));
-        if (target && action) block(target, action);
+static UIViewController *TopVC(void) {
+    UIViewController *vc = HostWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+static void CollectViews(UIView *v, NSMutableArray<UIView *> *out) {
+    if (v.hidden || v.alpha < 0.01) return;
+    [out addObject:v];
+    for (UIView *s in v.subviews) CollectViews(s, out);
+}
+
+static UIScrollView *BestScrollView(UIWindow *win) {
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
+    UIScrollView *best = nil; CGFloat bestArea = 0;
+    for (UIView *v in all) {
+        if (![v isKindOfClass:UIScrollView.class]) continue;
+        UIScrollView *sv = (UIScrollView *)v;
+        if (!sv.scrollEnabled) continue;
+        if (sv.contentSize.height < sv.bounds.size.height * 1.2) continue;
+        if (sv.contentSize.width > sv.bounds.size.width * 1.1) continue;
+        CGRect r = CGRectIntersection([sv convertRect:sv.bounds toView:win], win.bounds);
+        CGFloat area = r.size.width * r.size.height;
+        if (area > bestArea) { bestArea = area; best = sv; }
     }
+    return best;
 }
 
-static BOOL FBQNGestureLooksLikeTap(UIGestureRecognizer *gesture) {
-    if (!gesture.enabled) return NO;
-    NSString *name = NSStringFromClass(gesture.class);
-    for (NSString *bad in @[@"Pan", @"Pinch", @"Rotation", @"Swipe", @"Edge", @"Scroll", @"Zoom",
-                            @"Drag", @"Drop", @"Hover", @"Interaction", @"Selection", @"Loupe"]) {
-        if ([name containsString:bad]) return NO;
+#pragma mark - Video (AVPlayerLayer)
+
+static void CollectPlayerLayers(CALayer *l, NSMutableArray<AVPlayerLayer *> *out) {
+    if ([l isKindOfClass:AVPlayerLayer.class]) [out addObject:(AVPlayerLayer *)l];
+    for (CALayer *s in l.sublayers) CollectPlayerLayers(s, out);
+}
+
+static CGFloat VisibleArea(UIWindow *win, CALayer *l) {
+    CGRect r = CGRectIntersection([win.layer convertRect:l.bounds fromLayer:l], win.bounds);
+    return r.size.width * r.size.height;
+}
+
+// Player đang chiếm nhiều diện tích màn hình nhất
+static AVPlayer *VisiblePlayer(UIWindow *win) {
+    NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
+    CollectPlayerLayers(win.layer, ls);
+    AVPlayer *best = nil; CGFloat bestArea = 0;
+    for (AVPlayerLayer *l in ls) {
+        if (!l.player || l.hidden) continue;
+        CGFloat a = VisibleArea(win, l);
+        if (a > bestArea) { bestArea = a; best = l.player; }
     }
-    return YES;
+    return bestArea > 20000 ? best : nil;
 }
 
-typedef BOOL (^FBQNViewAction)(UIView *view);
+#pragma mark - Ẩn bài tài trợ / gợi ý
 
-static BOOL FBQNWalkTree(UIView *view, NSInteger depth, FBQNViewAction action) {
-    if (action(view)) return YES;
-    if (depth <= 0) return NO;
-    for (UIView *sub in view.subviews) {
-        if (FBQNWalkTree(sub, depth - 1, action)) return YES;
-    }
-    return NO;
+static NSArray<NSString *> *Markers(void) {
+    return @[@"được tài trợ", @"sponsored", @"gợi ý cho bạn", @"suggested for you", @"đề xuất cho bạn"];
 }
 
-static BOOL FBQNWalkTreeAndParents(UIView *button, FBQNViewAction action) {
-    if (FBQNWalkTree(button, 4, action)) return YES;
-    UIView *parent = button.superview;
-    for (NSInteger i = 0; i < 3 && parent; i++, parent = parent.superview) {
-        if (action(parent)) return YES;
-    }
-    return NO;
-}
-
-#pragma mark - Gesture driving
-
-static char kFBQNForcedStateKey;
-
-static Class FBQNForcedClassFor(Class original) {
-    NSString *name = [@"FBQNForced_" stringByAppendingString:NSStringFromClass(original)];
-    Class existing = NSClassFromString(name);
-    if (existing) return existing;
-    Class cls = objc_allocateClassPair(original, name.UTF8String, 0);
-    if (!cls) return Nil;
-
-    IMP stateIMP = imp_implementationWithBlock(^NSInteger(id me) {
-        return [objc_getAssociatedObject(me, &kFBQNForcedStateKey) integerValue];
-    });
-    class_addMethod(cls, @selector(state), stateIMP, "q@:");
-
-    IMP countIMP = imp_implementationWithBlock(^NSUInteger(__unused id me) { return 1; });
-    class_addMethod(cls, @selector(numberOfTouches), countIMP, "Q@:");
-
-    IMP locationIMP = imp_implementationWithBlock(^CGPoint(UIGestureRecognizer *me, UIView *target) {
-        UIView *base = me.view;
-        if (!base) return CGPointZero;
-        CGPoint center = CGPointMake(CGRectGetMidX(base.bounds), CGRectGetMidY(base.bounds));
-        return target ? [base convertPoint:center toView:target] : center;
-    });
-    class_addMethod(cls, @selector(locationInView:), locationIMP, "{CGPoint=dd}@:@");
-
-    IMP touchLocationIMP = imp_implementationWithBlock(^CGPoint(UIGestureRecognizer *me, __unused NSUInteger index, UIView *target) {
-        UIView *base = me.view;
-        if (!base) return CGPointZero;
-        CGPoint center = CGPointMake(CGRectGetMidX(base.bounds), CGRectGetMidY(base.bounds));
-        return target ? [base convertPoint:center toView:target] : center;
-    });
-    class_addMethod(cls, @selector(locationOfTouch:inView:), touchLocationIMP, "{CGPoint=dd}@:Q@");
-
-    objc_registerClassPair(cls);
-    return cls;
-}
-
-static BOOL FBQNDriveGesture(UIGestureRecognizer *gesture, BOOL withBegan) {
-    NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
-    FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
-        [pairs addObject:@[target, NSStringFromSelector(action)]];
-    });
-    if (pairs.count == 0) return NO;
-
-    Class original = object_getClass(gesture);
-    Class forced = FBQNForcedClassFor(original);
-    if (!forced) return NO;
-
-    void (^fire)(NSInteger) = ^(NSInteger state) {
-        objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, @(state), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        for (NSArray *pair in pairs) {
-            id target = pair[0];
-            SEL action = NSSelectorFromString(pair[1]);
-            if ([target respondsToSelector:action]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(target, action, gesture);
-            }
+// Chỉ xét nhãn ngắn nằm ở phần đầu bài viết để tránh ẩn nhầm bài có nội dung chứa chữ đó
+static BOOL HasMarker(UIView *v, UIView *cell, int depth) {
+    if (depth > 40) return NO;
+    NSString *l = v.accessibilityLabel;
+    if (l.length && l.length < 100) {
+        CGRect r = [v convertRect:v.bounds toView:cell];
+        if (r.origin.y < 90) {
+            NSString *n = Norm(l);
+            for (NSString *m in Markers()) if ([n containsString:m]) return YES;
         }
-    };
-
-    object_setClass(gesture, forced);
-    if (withBegan) {
-        fire(UIGestureRecognizerStateBegan);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            fire(UIGestureRecognizerStateEnded);
-            object_setClass(gesture, original);
-            objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        });
-    } else {
-        fire(UIGestureRecognizerStateEnded);
-        object_setClass(gesture, original);
-        objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return YES;
-}
-
-static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
-    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
-        if (!FBQNGestureLooksLikeTap(gesture)) continue;
-        NSString *name = NSStringFromClass(gesture.class);
-        if (![name containsString:@"Tap"] && ![name containsString:@"Touch"]) continue;
-        if (FBQNDriveGesture(gesture, withBegan)) return YES;
-    }
+    for (UIView *s in v.subviews) if (HasMarker(s, cell, depth + 1)) return YES;
     return NO;
 }
 
-#pragma mark - Direct wheel scrolling & birth date step
-
-static NSDate *FBQNRandomBirthDate(void) {
-    // Random năm sinh trong khoảng 1994 - 2005
-    NSInteger year = 1994 + (NSInteger)arc4random_uniform(12);
-    NSInteger month = 1 + (NSInteger)arc4random_uniform(12);
-
-    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-    NSDateComponents *ym = [[NSDateComponents alloc] init];
-    ym.year = year;
-    ym.month = month;
-    ym.day = 1;
-    NSDate *firstDay = [cal dateFromComponents:ym];
-    NSRange range = [cal rangeOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitMonth forDate:firstDay];
-    NSInteger day = 1 + (NSInteger)arc4random_uniform((uint32_t)range.length);
-
-    NSDateComponents *comps = [[NSDateComponents alloc] init];
-    comps.year = year;
-    comps.month = month;
-    comps.day = day;
-    return [cal dateFromComponents:comps];
-}
-
-static UIView *FBQNFindBirthDateView(UIView *root) {
-    if (!root || root.hidden || root.alpha < 0.01) return nil;
-    NSString *folded = FBQNFold(root.accessibilityLabel);
-    if (folded.length > 0 && ([folded containsString:@"ngay sinh"] || [folded containsString:@"tuoi"] ||
-                              [folded containsString:@"birthday"] || [folded containsString:@"date of birth"])) {
-        return root;
-    }
-    for (UIView *sub in root.subviews) {
-        UIView *found = FBQNFindBirthDateView(sub);
-        if (found) return found;
-    }
+static UICollectionView *FindFeed(UIView *v, int depth) {
+    if (depth > 30) return nil;
+    if ([v isKindOfClass:UICollectionView.class] && [v.accessibilityIdentifier isEqualToString:@"feed-table"])
+        return (UICollectionView *)v;
+    for (UIView *s in v.subviews) { UICollectionView *r = FindFeed(s, depth + 1); if (r) return r; }
     return nil;
 }
 
-static UITextField *FBQNFindBirthDateTextField(UIView *root) {
-    if (!root || root.hidden || root.alpha < 0.01) return nil;
-    if ([root isKindOfClass:UITextField.class]) {
-        NSString *folded = FBQNFold(root.accessibilityLabel);
-        if ([folded containsString:@"tuoi"] || [folded containsString:@"ngay sinh"] ||
-            [folded containsString:@"birthday"] || [folded containsString:@"date of birth"]) {
-            return (UITextField *)root;
-        }
+static void HideSponsored(UIWindow *win, BOOL on) {
+    UICollectionView *cv = FindFeed(win, 0); if (!cv) return;
+    for (UICollectionViewCell *c in cv.visibleCells) {
+        BOOL m = on && HasMarker(c, c, 0);
+        if (c.hidden != m) c.hidden = m;
     }
-    for (UIView *sub in root.subviews) {
-        UITextField *found = FBQNFindBirthDateTextField(sub);
-        if (found) return found;
-    }
-    return nil;
 }
 
-static BOOL FBQNTriggerViewTap(UIView *view) {
-    if (!view || view.hidden || view.alpha < 0.01) return NO;
+#pragma mark - Dump
 
-    if ([view isKindOfClass:UIControl.class]) {
-        UIControl *ctrl = (UIControl *)view;
-        if (ctrl.enabled) {
-            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
-            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+static NSString *Clip(NSString *s) {
+    if (!s.length) return @"";
+    s = [s stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    return s.length > 80 ? [[s substringToIndex:80] stringByAppendingString:@"…"] : s;
+}
+
+static void DumpView(UIView *v, int depth, NSMutableString *out, NSUInteger *count, UIView *skip) {
+    if (v == skip || v.hidden || v.alpha < 0.01 || *count > 6000 || depth > 60) return;
+    (*count)++;
+    CGRect r = [v convertRect:v.bounds toView:v.window];
+    NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)depth * 2 withString:@" " startingAtIndex:0];
+    NSMutableString *line = [NSMutableString stringWithFormat:@"%@%@ [%.0f,%.0f %.0fx%.0f]",
+        pad, NSStringFromClass(v.class), r.origin.x, r.origin.y, r.size.width, r.size.height];
+    if (v.isAccessibilityElement) [line appendString:@" AX"];
+    if (v.accessibilityLabel.length) [line appendFormat:@" label=\"%@\"", Clip(v.accessibilityLabel)];
+    if (v.accessibilityIdentifier.length) [line appendFormat:@" id=\"%@\"", Clip(v.accessibilityIdentifier)];
+    if (v.accessibilityTraits & UIAccessibilityTraitSelected) [line appendString:@" SELECTED"];
+    if ([v isKindOfClass:UIControl.class]) [line appendString:@" CONTROL"];
+    [out appendFormat:@"%@\n", line];
+    for (UIView *s in v.subviews) DumpView(s, depth + 1, out, count, skip);
+}
+
+static NSURL *WriteDump(UIView *skip) {
+    UIWindow *w = HostWindow(); if (!w) return nil;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"FBQuick dump %@\nBundle: %@  v%@\n\n",
+        NSDate.date, NSBundle.mainBundle.bundleIdentifier,
+        NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]];
+    NSUInteger count = 0;
+    DumpView(w, 0, out, &count, skip);
+
+    // Danh sách player video (chỉ ghi scheme/host/path, bỏ query chứa token)
+    [out appendString:@"\n== PLAYER LAYERS ==\n"];
+    NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
+    CollectPlayerLayers(w.layer, ls);
+    for (AVPlayerLayer *l in ls) {
+        AVPlayer *p = l.player; AVAsset *as = p.currentItem.asset;
+        NSString *u = @"(không phải URL asset)";
+        if ([as isKindOfClass:AVURLAsset.class]) {
+            NSURL *url = ((AVURLAsset *)as).URL;
+            u = [NSString stringWithFormat:@"%@://%@%@", url.scheme, url.host, url.path];
         }
+        [out appendFormat:@"area=%.0f rate=%.2f dur=%.1f cur=%.1f asset=%@ url=%@\n",
+            VisibleArea(w, l), p.rate, CMTimeGetSeconds(p.currentItem.duration), CMTimeGetSeconds(p.currentTime),
+            NSStringFromClass(as.class), u];
     }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"fbq_dump_%d.txt", (int)NSDate.date.timeIntervalSince1970]];
+    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return [NSURL fileURLWithPath:path];
+}
 
-    if ([view accessibilityActivate]) return YES;
-    if (FBQNDriveViewGestures(view, YES)) return YES;
-    if (FBQNDriveViewGestures(view, NO)) return YES;
+#pragma mark - Nhận diện nút Thích & Bạn chung
 
+// Nút Thích: id="cell-ufi-like-button", label dạng "Thích, 1.351 cảm xúc"
+static BOOL IsLikeCandidate(NSString *ident, NSString *label, UIAccessibilityTraits traits) {
+    if (traits & UIAccessibilityTraitSelected) return NO;
+    NSString *l = Norm(label);
+    for (NSString *bad in @[@"đã thích", @"bỏ thích", @"liked", @"unlike"])
+        if ([l hasPrefix:Norm(bad)]) return NO;
+    if ([ident isEqualToString:@"cell-ufi-like-button"]) return YES;
+    return [l hasPrefix:Norm(@"thích")] || [l hasPrefix:@"like"];
+}
+
+static NSInteger CountToday(NSString *dayKey, NSString *key) {
+    if (![[Defs() stringForKey:dayKey] isEqualToString:TodayKey()]) {
+        [Defs() setObject:TodayKey() forKey:dayKey]; [Defs() setInteger:0 forKey:key];
+    }
+    return [Defs() integerForKey:key];
+}
+
+static BOOL IsJoinGroupLabel(NSString *label) {
+    NSString *l = Norm(label); if (!l.length) return NO;
+    for (NSString *bad in @[@"hủy", @"huỷ", @"cancel", @"rời", @"leave", @"chờ", @"pending", @"đã ",
+                            @"cuộc gọi", @"call", @"phòng", @"room", @"sự kiện", @"event", @"live", @"trực tiếp"])
+        if ([l containsString:Norm(bad)]) return NO;
+    return [l hasPrefix:Norm(@"tham gia")] || [l hasPrefix:@"join"];
+}
+
+static BOOL IsAddFriendLabel(NSString *label) {
+    NSString *l = Norm(label); if (!l.length) return NO;
+    for (NSString *bad in @[@"hủy", @"huỷ", @"cancel", @"đã gửi", @"sent", @"gỡ", @"remove"])
+        if ([l containsString:Norm(bad)]) return NO;
+    for (NSString *ok in @[@"thêm bạn bè", @"add friend", @"kết bạn"])
+        if ([l hasPrefix:Norm(ok)]) return YES;
     return NO;
 }
 
-static void FBQNCollectIntersectingViews(UIView *view, UIWindow *window, CGRect targetRect, NSMutableArray<UIView *> *out) {
-    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
-    if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return;
-
-    CGRect rectInWin = [view.superview convertRect:view.frame toView:window];
-    if (CGRectIntersectsRect(rectInWin, targetRect) &&
-        CGRectGetWidth(rectInWin) >= 4.0 &&
-        CGRectGetHeight(rectInWin) >= 4.0) {
-        [out addObject:view];
-    }
-
-    for (UIView *sub in view.subviews) {
-        FBQNCollectIntersectingViews(sub, window, targetRect, out);
-    }
+static NSInteger ExtractMutualFromString(NSString *s) {
+    if (!s.length) return -1;
+    NSString *n = Norm(s);
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"(\\d+)\\s*(bạn chung|mutual\\s*friend)"
+                             options:NSRegularExpressionCaseInsensitive
+                               error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:n options:0 range:NSMakeRange(0, n.length)];
+    if (!m || m.numberOfRanges < 2) return -1;
+    NSString *numStr = [n substringWithRange:[m rangeAtIndex:1]];
+    return numStr.integerValue;
 }
 
-static BOOL FBQNOpenBirthDatePickerDeep(void) {
-    CGRect dobRect = CGRectMake(16.0, 192.0, 343.0, 60.0);
-    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
-
-    for (UIWindow *win in FBQNAllWindows()) {
-        UITextField *tf = FBQNFindBirthDateTextField(win);
-        if (tf) {
-            [candidates addObject:tf];
-            if (tf.superview) [candidates addObject:tf.superview];
-        }
-        FBQNCollectIntersectingViews(win, win, dobRect, candidates);
+static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, int depth) {
+    if (!obj || depth > 25) return;
+    if ([obj respondsToSelector:@selector(accessibilityLabel)]) {
+        NSString *l = [obj accessibilityLabel];
+        if (l.length) [out addObject:l];
     }
-
-    for (NSInteger i = (NSInteger)candidates.count - 1; i >= 0; i--) {
-        UIView *v = candidates[(NSUInteger)i];
-        if (FBQNTriggerViewTap(v)) {
-            return YES;
+    if ([obj isKindOfClass:UILabel.class]) {
+        NSString *t = ((UILabel *)obj).text;
+        if (t.length) [out addObject:t];
+    }
+    if ([obj respondsToSelector:@selector(accessibilityElements)]) {
+        NSArray *elems = [obj accessibilityElements];
+        for (id el in elems) CollectStringsDeep(el, out, depth + 1);
+    }
+    if ([obj isKindOfClass:UIView.class]) {
+        for (UIView *sub in ((UIView *)obj).subviews) {
+            CollectStringsDeep(sub, out, depth + 1);
         }
     }
-    return NO;
 }
 
-static UIPickerView *FBQNFindPickerViewInTree(UIView *root) {
-    if (!root || root.hidden || root.alpha < 0.01) return nil;
-    if ([root isKindOfClass:UIPickerView.class]) return (UIPickerView *)root;
-    for (UIView *sub in root.subviews) {
-        UIPickerView *found = FBQNFindPickerViewInTree(sub);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static UIPickerView *FBQNFindPickerViewAcrossWindows(void) {
-    for (UIWindow *win in FBQNAllWindows()) {
-        UIPickerView *found = FBQNFindPickerViewInTree(win);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static BOOL FBQNTrySelectStandardPickerDate(NSDate *date) {
-    UIPickerView *picker = FBQNFindPickerViewAcrossWindows();
-    if (!picker || picker.numberOfComponents < 3) return NO;
-
-    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay)
-                                     fromDate:date];
-
-    NSArray<NSNumber *> *targets = @[@(comps.day), @(comps.month), @(comps.year)];
-    for (NSInteger comp = 0; comp < MIN(picker.numberOfComponents, 3); comp++) {
-        NSInteger rows = [picker numberOfRowsInComponent:comp];
-        NSInteger targetVal = targets[(NSUInteger)comp].integerValue;
-        NSInteger bestRow = NSNotFound;
-
-        for (NSInteger r = 0; r < rows; r++) {
-            NSString *title = nil;
-            if ([picker.delegate respondsToSelector:@selector(pickerView:titleForRow:forComponent:)]) {
-                title = [picker.delegate pickerView:picker titleForRow:r forComponent:comp];
-            }
-            if (!title) {
-                UIView *v = [picker viewForRow:r forComponent:comp];
-                if ([v isKindOfClass:UILabel.class]) title = ((UILabel *)v).text;
-            }
-            NSInteger num = title.integerValue;
-            if (num == targetVal || [title containsString:[NSString stringWithFormat:@"%ld", (long)targetVal]]) {
-                bestRow = r;
-                break;
-            }
+static UIView *FindFriendCellContainer(UIView *btn, UIWindow *win) {
+    UIView *cur = btn.superview;
+    UIView *fallback = btn.superview;
+    int steps = 0;
+    while (cur && cur != win && steps < 14) {
+        NSString *aid = cur.accessibilityIdentifier ?: @"";
+        if ([aid hasPrefix:@"friends-home-pymk-"] || [aid hasPrefix:@"friends-home-request-"]) {
+            return cur;
         }
-
-        if (bestRow != NSNotFound) {
-            [picker selectRow:bestRow inComponent:comp animated:YES];
-            if ([picker.delegate respondsToSelector:@selector(pickerView:didSelectRow:inComponent:)]) {
-                [picker.delegate pickerView:picker didSelectRow:bestRow inComponent:comp];
-            }
+        CGRect r = [cur convertRect:cur.bounds toView:win];
+        if (r.size.width >= win.bounds.size.width * 0.85 && r.size.height >= 70 && r.size.height <= 220) {
+            fallback = cur;
         }
+        cur = cur.superview;
+        steps++;
     }
-    return YES;
+    return fallback;
 }
 
-static void FBQNCollectScrollViewsInRect(UIView *view, UIWindow *win, CGRect rect, NSMutableArray<UIScrollView *> *out) {
-    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
-    if ([view isKindOfClass:UIScrollView.class]) {
-        CGRect f = [view.superview convertRect:view.frame toView:win];
-        if (CGRectIntersectsRect(f, rect)) {
-            [out addObject:(UIScrollView *)view];
-        }
+static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
+    UIView *container = FindFriendCellContainer(btn, win);
+    if (!container) return 0;
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    CollectStringsDeep(container, texts, 0);
+    NSInteger best = 0;
+    for (NSString *t in texts) {
+        NSInteger c = ExtractMutualFromString(t);
+        if (c > best) best = c;
     }
-    for (UIView *sub in view.subviews) {
-        FBQNCollectScrollViewsInRect(sub, win, rect, out);
-    }
+    return best;
 }
 
-static void FBQNDrivePanGesturesInRect(UIView *view, UIWindow *win, CGRect rect, CGPoint delta) {
-    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
-    CGRect f = [view.superview convertRect:view.frame toView:win];
-    if (CGRectIntersectsRect(f, rect)) {
-        for (UIGestureRecognizer *g in [view.gestureRecognizers copy]) {
-            if ([g isKindOfClass:UIPanGestureRecognizer.class] && g.enabled) {
-                NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
-                FBQNEnumerateGestureTargets(g, ^(id target, SEL action) {
-                    [pairs addObject:@[target, NSStringFromSelector(action)]];
-                });
-                if (pairs.count > 0) {
-                    Class original = object_getClass(g);
-                    Class forced = FBQNForcedClassFor(original);
-                    if (forced) {
-                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, @(UIGestureRecognizerStateChanged), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)g;
-                        object_setClass(g, forced);
-                        [pan setTranslation:delta inView:win];
-                        for (NSArray *pair in pairs) {
-                            id target = pair[0];
-                            SEL action = NSSelectorFromString(pair[1]);
-                            if ([target respondsToSelector:action]) {
-                                ((void (*)(id, SEL, id))objc_msgSend)(target, action, g);
-                            }
-                        }
-                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, @(UIGestureRecognizerStateEnded), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        for (NSArray *pair in pairs) {
-                            id target = pair[0];
-                            SEL action = NSSelectorFromString(pair[1]);
-                            if ([target respondsToSelector:action]) {
-                                ((void (*)(id, SEL, id))objc_msgSend)(target, action, g);
-                            }
-                        }
-                        object_setClass(g, original);
-                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    }
-                }
-            }
-        }
-    }
-    for (UIView *sub in view.subviews) {
-        FBQNDrivePanGesturesInRect(sub, win, rect, delta);
-    }
-}
+#pragma mark - Controller
 
-static void FBQNStepColumnScroll(CGFloat colX, CGFloat dyPerStep, NSInteger stepsLeft, void (^done)(void)) {
-    if (stepsLeft <= 0) {
-        if (done) done();
-        return;
-    }
-
-    UIWindow *win = FBQNKeyWindow();
-    CGRect colRect = CGRectMake(colX - 35.0, 440.0, 70.0, 220.0);
-    NSMutableArray<UIScrollView *> *scrolls = [NSMutableArray array];
-    for (UIWindow *w in FBQNAllWindows()) {
-        FBQNCollectScrollViewsInRect(w, w, colRect, scrolls);
-    }
-
-    BOOL movedAny = NO;
-    for (UIScrollView *sv in scrolls) {
-        CGPoint nextOffset = CGPointMake(sv.contentOffset.x, sv.contentOffset.y - dyPerStep);
-        [sv setContentOffset:nextOffset animated:YES];
-        if ([sv.delegate respondsToSelector:@selector(scrollViewDidScroll:)]) {
-            [sv.delegate scrollViewDidScroll:sv];
-        }
-        if ([sv.delegate respondsToSelector:@selector(scrollViewDidEndDragging:willDecelerate:)]) {
-            [sv.delegate scrollViewDidEndDragging:sv willDecelerate:YES];
-        }
-        if ([sv.delegate respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) {
-            [sv.delegate scrollViewDidEndDecelerating:sv];
-        }
-        movedAny = YES;
-    }
-
-    if (!movedAny && win) {
-        for (UIWindow *w in FBQNAllWindows()) {
-            FBQNDrivePanGesturesInRect(w, w, colRect, CGPointMake(0.0, dyPerStep));
-        }
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        FBQNStepColumnScroll(colX, dyPerStep, stepsLeft - 1, done);
-    });
-}
-
-static void FBQNSelectRandomBirthDateViaWheel(NSDate *targetDate, void (^completion)(void)) {
-    if (FBQNTrySelectStandardPickerDate(targetDate)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (completion) completion();
-        });
-        return;
-    }
-
-    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay)
-                                     fromDate:targetDate];
-
-    NSInteger yearDiff = MAX(21, MIN(32, 2026 - comps.year));
-    NSInteger yearSteps = MAX(6, yearDiff / 2);
-    NSInteger monthSteps = MAX(1, (NSInteger)labs(comps.month - 12) / 2);
-    NSInteger daySteps = MAX(1, (NSInteger)labs(comps.day - 16) / 3);
-
-    CGFloat monthDy = (comps.month < 12) ? 55.0 : -55.0;
-    CGFloat dayDy = (comps.day < 16) ? 55.0 : -55.0;
-
-    // 1. Cuộn cột Năm (x ≈ 285)
-    FBQNStepColumnScroll(285.0, 95.0, yearSteps, ^{
-        // 2. Cuộn cột Tháng (x ≈ 187)
-        FBQNStepColumnScroll(187.0, monthDy, monthSteps, ^{
-            // 3. Cuộn cột Ngày (x ≈ 90)
-            FBQNStepColumnScroll(90.0, dayDy, daySteps, ^{
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (completion) completion();
-                });
-            });
-        });
-    });
-}
-
-static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
-    UIView *dobView = FBQNFindBirthDateView(FBQNKeyWindow());
-    if (!dobView) {
-        if (retriesLeft > 0) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                FBQNRunBirthDateStepWithRetry(retriesLeft - 1);
-            });
-        }
-        return;
-    }
-
-    // 1. Quét sâu vùng [16,192 343x60] để bật bảng chọn ngày sinh
-    FBQNOpenBirthDatePickerDeep();
-
-    // 2. Chờ 0.9s cho picker mở hoàn tất rồi cuộn trực tiếp bánh xe
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSDate *randomDOB = FBQNRandomBirthDate();
-        FBQNSelectRandomBirthDateViaWheel(randomDOB, ^{
-            // 3. Tiếp tục bấm nút "Tiếp"
-            FBQNAutoContinue();
-        });
-    });
-}
-
-#pragma mark - Diagnostics
-
-static void FBQNDescribeView(UIView *view, NSInteger indent, NSInteger depth, NSMutableString *out) {
-    NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)(indent * 2) withString:@" " startingAtIndex:0];
-    CGRect f = view.frame;
-    [out appendFormat:@"%@%@ [%.0f,%.0f %.0fx%.0f] ui=%d axEl=%d label=%@\n",
-        pad, NSStringFromClass(view.class), f.origin.x, f.origin.y, f.size.width, f.size.height,
-        view.userInteractionEnabled, view.isAccessibilityElement, view.accessibilityLabel ?: @""];
-
-    if ([view isKindOfClass:UIControl.class]) {
-        UIControl *control = (UIControl *)view;
-        [out appendFormat:@"%@  control enabled=%d touchUpTargets:", pad, control.enabled];
-        for (id item in control.allTargets) {
-            id target = (item == (id)NSNull.null) ? nil : item;
-            for (NSString *name in [control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside]) {
-                [out appendFormat:@" %@.%@", NSStringFromClass([item class]), name];
-            }
-        }
-        [out appendString:@"\n"];
-    }
-    for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
-        [out appendFormat:@"%@  gesture %@ enabled=%d state=%ld:", pad, NSStringFromClass(gesture.class),
-            gesture.enabled, (long)gesture.state];
-        FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
-            [out appendFormat:@" %@.%@", NSStringFromClass([target class]), NSStringFromSelector(action)];
-        });
-        [out appendString:@"\n"];
-    }
-    if (depth <= 0) return;
-    for (UIView *sub in view.subviews) FBQNDescribeView(sub, indent + 1, depth - 1, out);
-}
-
-static void FBQNListLabels(UIView *view, NSMutableString *out) {
-    if (!view || view.hidden || out.length > 6000) return;
-    if (view.accessibilityLabel.length > 0 && ![view isKindOfClass:UITextField.class]) {
-        [out appendFormat:@"  %@ label=%@\n", NSStringFromClass(view.class), view.accessibilityLabel];
-    }
-    for (UIView *sub in view.subviews) FBQNListLabels(sub, out);
-}
-
-static NSString *FBQNDiagnostics(UIView *button) {
-    NSMutableString *out = [NSMutableString stringWithString:@"FBQN diag\n"];
-    if (!button) {
-        [out appendString:@"Khong tim thay view nhan Tiep/Next. Cac view co nhan:\n"];
-        FBQNListLabels(FBQNKeyWindow(), out);
-        return out;
-    }
-    [out appendString:@"== nut Tiep + con ==\n"];
-    FBQNDescribeView(button, 0, 4, out);
-    [out appendString:@"== cac view cha ==\n"];
-    UIView *parent = button.superview;
-    for (NSInteger i = 0; i < 4 && parent; i++, parent = parent.superview) {
-        FBQNDescribeView(parent, i + 1, 0, out);
-    }
-    return out;
-}
-
-static void FBQNReportNextFailure(UIView *button, NSString *log) {
-    FBQNChainedBirthDateFlow = NO;
-    UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n%@", log ?: @"", FBQNDiagnostics(button)];
-    UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
-    if (!top) return;
-    NSString *message = [NSString stringWithFormat:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé.\n\n%@\nThông tin chẩn đoán đã được sao chép vào clipboard, bạn dán gửi mình để mình chỉnh lại.", log ?: @""];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đã điền xong"
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
-    [top presentViewController:alert animated:YES completion:nil];
-}
-
-static void FBQNRunAttempts(UIView *button, NSArray<NSString *> *names, NSArray<FBQNViewAction> *actions,
-                            NSUInteger index, NSMutableString *log) {
-    if (!button.window) {
-        if (FBQNChainedBirthDateFlow) {
-            FBQNChainedBirthDateFlow = NO;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                FBQNRunBirthDateStepWithRetry(10);
-            });
-        }
-        return;
-    }
-    if (index >= actions.count) {
-        FBQNReportNextFailure(button, log);
-        return;
-    }
-    BOOL ran = actions[index](button);
-    [log appendFormat:@"- %@: %@\n", names[index], ran ? @"đã chạy nhưng màn hình không đổi" : @"không áp dụng được"];
-    double delay = ran ? 1.0 : 0.05;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        FBQNRunAttempts(button, names, actions, index + 1, log);
-    });
-}
-
-static void FBQNAutoContinue(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [FBQNKeyWindow() endEditing:YES];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIView *button = FBQNFindViewWithLabels(FBQNKeyWindow(), @[@"tiep", @"tiep tuc", @"next", @"continue"]);
-            if (!button) {
-                FBQNReportNextFailure(nil, @"- không tìm thấy view có nhãn Tiếp/Next\n");
-                return;
-            }
-            NSArray<NSString *> *names = @[@"accessibilityActivate", @"gesture Began→Ended", @"gesture Ended"];
-            NSArray<FBQNViewAction> *actions = @[
-                ^BOOL(UIView *v) { return [v accessibilityActivate]; },
-                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, YES); }); },
-                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, NO); }); }
-            ];
-            FBQNRunAttempts(button, names, actions, 0, [NSMutableString string]);
-        });
-    });
-}
-
-static void FBQNOpenPanel(void) {
-    UIWindow *window = FBQNKeyWindow();
-    UIViewController *top = FBQNTopController(window.rootViewController);
-    if (!top || top.isBeingPresented || top.isBeingDismissed) return;
-    if ([top isKindOfClass:UIAlertController.class]) return;
-    if ([top isKindOfClass:FBQNPanelController.class] || [top isKindOfClass:FBQNStepOneViewController.class]) return;
-
-    FBQNPanelController *panel = [[FBQNPanelController alloc] init];
-    UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:panel];
-    navigation.navigationBarHidden = YES;
-    navigation.modalPresentationStyle = UIModalPresentationOverFullScreen;
-    navigation.view.backgroundColor = UIColor.clearColor;
-    [top presentViewController:navigation animated:YES completion:nil];
-}
-
-@interface FBQNActionProxy : NSObject
+@interface FBQController : NSObject
+@property (nonatomic) BOOL running, likeMode, speedTouched, batchFriendRunning;
+@property (nonatomic) NSUInteger generation;
+@property (nonatomic) NSInteger batchFriendRemaining, batchFriendScrollTries;
+@property (nonatomic) CFTimeInterval lastScroll;
+@property (nonatomic, strong) NSMutableSet<NSString *> *triedFriendKeys;
+@property (nonatomic, strong) UIButton *button, *friendButton, *groupButton;
 + (instancetype)shared;
-- (void)open;
-- (void)openFromTap:(UITapGestureRecognizer *)gesture;
-- (void)moveButton:(UIPanGestureRecognizer *)gesture;
+- (void)install;
 @end
 
-static UIButton *FBQNFindExistingButton(void) {
-    UIApplication *app = UIApplication.sharedApplication;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in app.connectedScenes) {
-            if (![scene isKindOfClass:UIWindowScene.class]) continue;
-            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-                for (UIView *view in window.subviews) {
-                    if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return (UIButton *)view;
-                }
-            }
+@implementation FBQController
+
++ (instancetype)shared {
+    static FBQController *c; static dispatch_once_t t;
+    dispatch_once(&t, ^{ c = [FBQController new]; });
+    return c;
+}
+
+- (void)install {
+    [Defs() registerDefaults:@{ @"fbq.min": @4.0, @"fbq.max": @9.0, @"fbq.chance": @35.0, @"fbq.limit": @40,
+                                @"fbq.hide": @NO, @"fbq.friendBtn": @NO, @"fbq.groupBtn": @NO,
+                                @"fbq.glimit": @10, @"fbq.flimit": @15, @"fbq.reelsWait": @YES, @"fbq.speed": @1.0 }];
+    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        UIWindow *w = HostWindow(); if (!w) return;
+        if (!self.button) [self buildButton];
+        if (self.button.superview != w) [w addSubview:self.button];
+        [w bringSubviewToFront:self.button];
+        if ([Defs() boolForKey:@"fbq.friendBtn"]) {
+            if (!self.friendButton) [self buildFriendButton];
+            if (self.friendButton.superview != w) [w addSubview:self.friendButton];
+            [w bringSubviewToFront:self.friendButton];
+        } else if (self.friendButton.superview) {
+            [self.friendButton removeFromSuperview];
         }
-    }
-    return nil;
-}
-
-static BOOL FBQNInstallFloatingButton(void) {
-    UIButton *existing = FBQNFindExistingButton();
-    if (existing) {
-        [existing.superview bringSubviewToFront:existing];
-        return YES;
-    }
-
-    UIWindow *window = FBQNKeyWindow();
-    if (!window) return NO;
-
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.accessibilityIdentifier = FBQNButtonIdentifier;
-    button.frame = CGRectMake(window.bounds.size.width - 66.0, window.bounds.size.height * 0.56, 54.0, 54.0);
-    button.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin;
-    button.backgroundColor = [UIColor colorWithRed:0.10 green:0.39 blue:0.88 alpha:0.96];
-    button.layer.cornerRadius = 27.0;
-    button.layer.borderWidth = 1.0;
-    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.75].CGColor;
-    [button setTitle:@"FN" forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
-
-    FBQNActionProxy *proxy = [FBQNActionProxy shared];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:proxy action:@selector(openFromTap:)];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:proxy action:@selector(moveButton:)];
-    pan.minimumNumberOfTouches = 1;
-    pan.maximumNumberOfTouches = 1;
-    pan.cancelsTouchesInView = YES;
-    [tap requireGestureRecognizerToFail:pan];
-    [button addGestureRecognizer:pan];
-    [button addGestureRecognizer:tap];
-
-    [window addSubview:button];
-    return YES;
-}
-
-static void FBQNScheduleInstall(NSInteger attempt) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (FBQNInstallFloatingButton()) return;
-        if (attempt < 10) FBQNScheduleInstall(attempt + 1);
+        if ([Defs() boolForKey:@"fbq.groupBtn"]) {
+            if (!self.groupButton) [self buildGroupButton];
+            if (self.groupButton.superview != w) [w addSubview:self.groupButton];
+            [w bringSubviewToFront:self.groupButton];
+        } else if (self.groupButton.superview) {
+            [self.groupButton removeFromSuperview];
+        }
+        HideSponsored(w, [Defs() boolForKey:@"fbq.hide"]);
+        [self applySpeed:w];
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self toast:[NSString stringWithFormat:@"Profile: %@", FBQCurrentProfile()]];
     });
 }
 
-@implementation FBQNActionProxy
-+ (instancetype)shared {
-    static FBQNActionProxy *proxy;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ proxy = [FBQNActionProxy new]; });
-    return proxy;
+- (void)applySpeed:(UIWindow *)w {
+    double sp = [Defs() doubleForKey:@"fbq.speed"];
+    if (fabs(sp - 1.0) < 0.01 && !self.speedTouched) return;
+    NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
+    CollectPlayerLayers(w.layer, ls);
+    for (AVPlayerLayer *l in ls) {
+        AVPlayer *p = l.player;
+        if (!p || p.timeControlStatus != AVPlayerTimeControlStatusPlaying) continue;
+        if (fabs(p.rate - sp) > 0.01) p.rate = (float)sp;
+    }
+    self.speedTouched = fabs(sp - 1.0) > 0.01;
 }
-- (void)open { FBQNOpenPanel(); }
-- (void)openFromTap:(UITapGestureRecognizer *)gesture {
-    if (gesture.state == UIGestureRecognizerStateRecognized) FBQNOpenPanel();
+
+- (void)buildGroupButton {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 64, 340, 48, 48);
+    b.layer.cornerRadius = 24;
+    b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+    [b setTitle:@"👥+" forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:16];
+    [b addTarget:self action:@selector(joinGroupOnce) forControlEvents:UIControlEventTouchUpInside];
+    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
+    self.groupButton = b;
 }
-- (void)moveButton:(UIPanGestureRecognizer *)gesture {
-    UIView *view = gesture.view;
-    UIView *superview = view.superview;
-    if (!view || !superview) return;
-    CGPoint translation = [gesture translationInView:superview];
-    view.center = CGPointMake(view.center.x + translation.x, view.center.y + translation.y);
-    [gesture setTranslation:CGPointZero inView:superview];
-    CGFloat halfW = CGRectGetWidth(view.bounds) / 2.0;
-    CGFloat halfH = CGRectGetHeight(view.bounds) / 2.0;
-    CGFloat x = MIN(MAX(view.center.x, halfW + 6.0), CGRectGetWidth(superview.bounds) - halfW - 6.0);
-    CGFloat y = MIN(MAX(view.center.y, halfH + 50.0), CGRectGetHeight(superview.bounds) - halfH - 50.0);
-    view.center = CGPointMake(x, y);
+
+- (void)buildFriendButton {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 64, 280, 48, 48);
+    b.layer.cornerRadius = 24;
+    b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+    [b setTitle:@"👤+" forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:16];
+    [b addTarget:self action:@selector(promptAddFriendsBatch) forControlEvents:UIControlEventTouchUpInside];
+    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
+    self.friendButton = b;
 }
+
+- (void)buildButton {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(UIScreen.mainScreen.bounds.size.width - 64, 220, 48, 48);
+    b.layer.cornerRadius = 24;
+    b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+    [b addTarget:self action:@selector(onTap) forControlEvents:UIControlEventTouchUpInside];
+    [b addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLong:)]];
+    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
+    self.button = b;
+    [self refreshTitle];
+}
+
+- (void)refreshTitle {
+    NSString *t = self.running ? @"⏸" : @"▶︎";
+    if (self.likeMode) t = [t stringByAppendingString:@"♥"];
+    [self.button setTitle:t forState:UIControlStateNormal];
+    self.button.titleLabel.font = [UIFont systemFontOfSize:self.likeMode ? 16 : 20];
+}
+
+- (void)setRunning:(BOOL)running {
+    _running = running; self.generation++; [self refreshTitle];
+    if (running) [self scheduleNext];
+}
+
+- (void)onTap { self.running = !self.running; }
+
+- (void)onLong:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    [[UIImpactFeedbackGenerator new] impactOccurred];
+    [self showMenu];
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view; CGPoint p = [g translationInView:v.superview];
+    v.center = CGPointMake(v.center.x + p.x, v.center.y + p.y);
+    [g setTranslation:CGPointZero inView:v.superview];
+}
+
+- (void)toast:(NSString *)text {
+    UIWindow *w = HostWindow(); if (!w) return;
+    UILabel *l = [UILabel new];
+    l.text = text; l.textAlignment = NSTextAlignmentCenter;
+    l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    l.textColor = UIColor.whiteColor;
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+    l.layer.cornerRadius = 10; l.clipsToBounds = YES;
+    CGFloat wd = MIN(w.bounds.size.width - 40, [l sizeThatFits:CGSizeMake(300, 28)].width + 24);
+    l.frame = CGRectMake((w.bounds.size.width - wd) / 2, w.bounds.size.height - 150, wd, 28);
+    [w addSubview:l];
+    [UIView animateWithDuration:0.4 delay:1.6 options:0 animations:^{ l.alpha = 0; }
+                     completion:^(BOOL f) { [l removeFromSuperview]; }];
+}
+
+#pragma mark Menu
+
+- (void)addToggle:(NSString *)title key:(NSString *)key to:(UIAlertController *)a {
+    NSString *t = [NSString stringWithFormat:@"%@: %@", title, [Defs() boolForKey:key] ? @"BẬT" : @"TẮT"];
+    [a addAction:[UIAlertAction actionWithTitle:t style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [Defs() setBool:![Defs() boolForKey:key] forKey:key];
+    }]];
+}
+
+- (void)showMenu {
+    self.running = NO;
+    self.batchFriendRunning = NO;
+    NSString *msg = [NSString stringWithFormat:@"Like hôm nay: %ld/%ld", (long)LikesToday(), (long)CfgLimit()];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"FBQuick" message:msg
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    a.popoverPresentationController.sourceView = self.button;
+    a.popoverPresentationController.sourceRect = self.button.bounds;
+
+    [a addAction:[UIAlertAction actionWithTitle:(self.likeMode ? @"Tự Like: BẬT" : @"Tự Like: TẮT")
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        self.likeMode = !self.likeMode; [self refreshTitle];
+    }]];
+    [self addToggle:@"Ẩn bài tài trợ/gợi ý" key:@"fbq.hide" to:a];
+    [self addToggle:@"Reels: chờ hết video rồi lướt" key:@"fbq.reelsWait" to:a];
+    [self addToggle:@"Nút kết bạn nổi (👤+)" key:@"fbq.friendBtn" to:a];
+    [self addToggle:@"Nút tham gia nhóm nổi (👥+)" key:@"fbq.groupBtn" to:a];
+    [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Profile: %@ (đổi)…", FBQCurrentProfile()]
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showProfiles]; }]];
+
+    double sp = [Defs() doubleForKey:@"fbq.speed"];
+    [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Tốc độ video: %gx (đổi)", sp]
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSArray *opts = @[@1.0, @1.25, @1.5, @2.0, @0.75];
+        NSUInteger i = 0;
+        for (NSUInteger k = 0; k < opts.count; k++) if (fabs([opts[k] doubleValue] - sp) < 0.01) i = k;
+        double nx = [opts[(i + 1) % opts.count] doubleValue];
+        [Defs() setDouble:nx forKey:@"fbq.speed"];
+        [self toast:[NSString stringWithFormat:@"Tốc độ video: %gx", nx]];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cài đặt số (thời gian, xác suất, giới hạn)…"
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showNumbers]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Dump cây view (gửi cho dev)" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSURL *url = WriteDump(self.button); if (!url) return;
+            UIActivityViewController *s = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+            s.popoverPresentationController.sourceView = self.button;
+            [TopVC() presentViewController:s animated:YES completion:nil];
+        });
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đặt lại bộ đếm Like" style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) { ResetLikes(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (void)showNumbers {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Cài đặt số" message:nil
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    NSArray *fields = @[
+        @[@"Chờ tối thiểu (giây)", [NSString stringWithFormat:@"%g", CfgMin()]],
+        @[@"Chờ tối đa (giây)",    [NSString stringWithFormat:@"%g", CfgMax()]],
+        @[@"Xác suất Like (%)",    [NSString stringWithFormat:@"%g", CfgChance()]],
+        @[@"Giới hạn Like/ngày",   [NSString stringWithFormat:@"%ld", (long)CfgLimit()]],
+    ];
+    for (NSArray *f in fields) {
+        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = f[0]; tf.text = f[1]; tf.keyboardType = UIKeyboardTypeDecimalPad;
+        }];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        double mn = MAX(1.0, a.textFields[0].text.doubleValue);
+        double mx = MAX(mn + 0.5, a.textFields[1].text.doubleValue);
+        double ch = MIN(100.0, MAX(0.0, a.textFields[2].text.doubleValue));
+        NSInteger lim = MIN(500, MAX(0, a.textFields[3].text.integerValue));
+        [Defs() setDouble:mn forKey:@"fbq.min"]; [Defs() setDouble:mx forKey:@"fbq.max"];
+        [Defs() setDouble:ch forKey:@"fbq.chance"]; [Defs() setInteger:lim forKey:@"fbq.limit"];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark Profile
+
+- (void)showProfiles {
+    NSString *cur = FBQCurrentProfile();
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Profile"
+        message:@"Mỗi profile có dữ liệu và đăng nhập riêng. Khi đổi, app sẽ thoát, bạn mở lại để dùng."
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    a.popoverPresentationController.sourceView = self.button;
+    for (NSString *p in FBQProfileList()) {
+        if ([p isEqualToString:cur]) {
+            [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"✓ %@ (đang dùng)", p]
+                                                  style:UIAlertActionStyleDefault handler:nil]];
+        } else {
+            [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Chuyển sang: %@", p]
+                                                  style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self confirmSwitch:p]; }]];
+        }
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"Tạo profile mới…" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) { [self promptNewProfile]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Xoá profile…" style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) { [self showDeleteProfiles]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (void)confirmSwitch:(NSString *)p {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Chuyển sang \"%@\"?", p]
+        message:@"App sẽ thoát. Hãy mở lại Facebook. Profile mới sẽ ở trạng thái chưa đăng nhập."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Chuyển" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self doSwitch:p]; }]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (void)doSwitch:(NSString *)p {
+    NSString *err = nil;
+    if (!FBQSwitchProfile(p, &err)) { [self toast:err ?: @"Lỗi chuyển profile"]; return; }
+    [self toast:@"Đã chuyển. Đang thoát…"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
+}
+
+- (void)promptNewProfile {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Tạo profile mới" message:@"Chỉ dùng chữ thường, số, _ và -"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"vd: acc2"; }];
+    [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Tạo" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *n = FBQSanitizeProfileName(a.textFields[0].text);
+        if (!n || !FBQCreateProfile(n)) { [self toast:@"Tên không hợp lệ"]; return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self confirmSwitch:n]; });
+    }]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (void)showDeleteProfiles {
+    NSString *cur = FBQCurrentProfile();
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Xoá profile" message:@"Dữ liệu và phiên đăng nhập trong profile sẽ mất."
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    a.popoverPresentationController.sourceView = self.button;
+    for (NSString *p in FBQProfileList()) {
+        if ([p isEqualToString:cur]) continue;
+        [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Xoá: %@", p] style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *x) {
+            UIAlertController *c = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Xoá \"%@\"?", p]
+                message:@"Không thể hoàn tác." preferredStyle:UIAlertControllerStyleAlert];
+            [c addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+            [c addAction:[UIAlertAction actionWithTitle:@"Xoá" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *y) {
+                [self toast:FBQDeleteProfile(p) ? @"Đã xoá profile" : @"Không xoá được"];
+            }]];
+            [TopVC() presentViewController:c animated:YES completion:nil];
+        }]];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark Vòng lặp
+
+- (void)scheduleNext {
+    if (!self.running) return;
+    NSUInteger gen = self.generation;
+    UIWindow *w = HostWindow();
+    UIScrollView *sv = w ? BestScrollView(w) : nil;
+    BOOL reels = [Defs() boolForKey:@"fbq.reelsWait"] && sv.isPagingEnabled;
+    NSTimeInterval d = reels ? 0.4 : CfgMin() + (CfgMax() - CfgMin()) * Rand01();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.running || gen != self.generation) return;
+        [self tickReels:reels];
+        [self scheduleNext];
+    });
+}
+
+- (void)tickReels:(BOOL)reels {
+    UIWindow *win = HostWindow(); if (!win) return;
+    UIScrollView *sv = BestScrollView(win); if (!sv) return;
+    if (sv.isTracking || sv.isDragging || sv.isDecelerating) return;
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (reels) {
+        if (now - self.lastScroll < 1.5) return;
+        AVPlayer *p = VisiblePlayer(win);
+        double dur = p ? CMTimeGetSeconds(p.currentItem.duration) : NAN;
+        if (isfinite(dur) && dur > 0) {
+            if (dur - CMTimeGetSeconds(p.currentTime) > 0.9) return;
+        } else if (now - self.lastScroll < MAX(CfgMin(), 6.0)) {
+            return;
+        }
+    }
+
+    CGFloat h = sv.bounds.size.height;
+    CGFloat step = sv.isPagingEnabled ? h : h * (0.6 + 0.3 * Rand01());
+    CGFloat maxY = sv.contentSize.height + sv.adjustedContentInset.bottom - h;
+    CGFloat y = MIN(sv.contentOffset.y + step, maxY);
+    if (y <= sv.contentOffset.y + 1) return;
+    self.lastScroll = now;
+
+    [UIView animateWithDuration:0.6 delay:0 options:UIViewAnimationOptionCurveEaseInOut
+                     animations:^{ sv.contentOffset = CGPointMake(sv.contentOffset.x, y); }
+                     completion:nil];
+
+    if (self.likeMode && !reels && Rand01() * 100.0 < CfgChance() && LikesToday() < CfgLimit()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.9 + Rand01()) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ if (self.running) [self tryLike]; });
+    }
+}
+
+#pragma mark Kết bạn hàng loạt (ưu tiên bạn chung cao -> không có bạn chung -> đủ số lượng)
+
+- (void)promptAddFriendsBatch {
+    if (self.batchFriendRunning) {
+        self.batchFriendRunning = NO;
+        [self toast:@"Đã dừng tự kết bạn"];
+        return;
+    }
+    NSInteger leftDaily = CfgFriendLimit() - FriendsToday();
+    if (leftDaily <= 0) {
+        [self toast:[NSString stringWithFormat:@"Đã đủ giới hạn %ld/ngày", (long)CfgFriendLimit()]];
+        return;
+    }
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"Kết bạn hàng loạt"
+                       message:[NSString stringWithFormat:@"Ưu tiên bạn chung cao, hết sẽ kết người không có bạn chung.\nCòn lại hôm nay: %ld/%ld",
+                                (long)leftDaily, (long)CfgFriendLimit()]
+                preferredStyle:UIAlertControllerStyleAlert];
+
+    NSInteger defCount = MIN((NSInteger)5, leftDaily);
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Nhập số lượng muốn kết (vd: 5)";
+        tf.text = [NSString stringWithFormat:@"%ld", (long)defCount];
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+
+    [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Bắt đầu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        NSInteger want = a.textFields.firstObject.text.integerValue;
+        if (want <= 0) {
+            [self toast:@"Số lượng phải lớn hơn 0"];
+            return;
+        }
+        self.batchFriendRunning = YES;
+        self.batchFriendRemaining = MIN(want, leftDaily);
+        self.batchFriendScrollTries = 0;
+        self.triedFriendKeys = [NSMutableSet set];
+        [self stepBatchAddFriends];
+    }]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (NSString *)candidateKeyForButton:(UIView *)btn win:(UIWindow *)win {
+    UIView *cell = FindFriendCellContainer(btn, win);
+    if (cell.accessibilityIdentifier.length) return cell.accessibilityIdentifier;
+    CGRect r = [btn convertRect:btn.bounds toView:win];
+    return [NSString stringWithFormat:@"%@|%.0f|%.0f", btn.accessibilityLabel ?: @"", r.origin.x, r.origin.y];
+}
+
+- (void)stepBatchAddFriends {
+    if (!self.batchFriendRunning) return;
+    if (self.batchFriendRemaining <= 0 || FriendsToday() >= CfgFriendLimit()) {
+        self.batchFriendRunning = NO;
+        [self toast:[NSString stringWithFormat:@"Hoàn tất! Hôm nay: %ld/%ld", (long)FriendsToday(), (long)CfgFriendLimit()]];
+        return;
+    }
+
+    UIWindow *win = HostWindow();
+    if (!win) { self.batchFriendRunning = NO; return; }
+
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
+
+    CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(100, 0, 60, 0));
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+
+    for (UIView *v in all) {
+        if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
+        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
+        if (!IsAddFriendLabel(v.accessibilityLabel)) continue;
+
+        CGRect r = [v convertRect:v.bounds toView:win];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+        if (!CGRectContainsPoint(zone, c)) continue;
+
+        NSString *key = [self candidateKeyForButton:v win:win];
+        if ([self.triedFriendKeys containsObject:key]) continue;
+
+        NSInteger mutual = MutualCountForAddButton(v, win);
+        [candidates addObject:@{
+            @"view": v,
+            @"key": key,
+            @"mutual": @(mutual),
+            @"y": @(c.y)
+        }];
+    }
+
+    [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSInteger ma = [a[@"mutual"] integerValue];
+        NSInteger mb = [b[@"mutual"] integerValue];
+        if (ma != mb) return (ma > mb) ? NSOrderedAscending : NSOrderedDescending;
+        return [[a[@"y"] compare:b[@"y"]]];
+    }];
+
+    NSDictionary *pick = candidates.firstObject;
+    if (!pick) {
+        UIScrollView *sv = BestScrollView(win);
+        CGFloat maxY = sv ? (sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height) : 0;
+        if (sv && self.batchFriendScrollTries < 12 && sv.contentOffset.y < maxY - 2) {
+            self.batchFriendScrollTries++;
+            CGFloat nextY = MIN(sv.contentOffset.y + sv.bounds.size.height * 0.75, maxY);
+            [UIView animateWithDuration:0.45 animations:^{
+                sv.contentOffset = CGPointMake(sv.contentOffset.x, nextY);
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self stepBatchAddFriends];
+            });
+        } else {
+            self.batchFriendRunning = NO;
+            [self toast:[NSString stringWithFormat:@"Hết danh sách gợi ý (còn thiếu %ld)", (long)self.batchFriendRemaining]];
+        }
+        return;
+    }
+
+    self.batchFriendScrollTries = 0;
+    UIView *best = pick[@"view"];
+    NSString *key = pick[@"key"];
+    NSInteger mutual = [pick[@"mutual"] integerValue];
+    [self.triedFriendKeys addObject:key];
+
+    NSString *before = best.accessibilityLabel;
+    BOOL ok = [best accessibilityActivate];
+    if (!ok && [best isKindOfClass:UIControl.class]) {
+        [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.batchFriendRunning) return;
+        BOOL changed = best.window == nil || best.hidden ||
+                       ![before isEqualToString:best.accessibilityLabel ?: @""];
+        if (changed) {
+            BumpFriends();
+            self.batchFriendRemaining--;
+            [self toast:[NSString stringWithFormat:@"Đã gửi (%ld bạn chung) • Còn %ld",
+                         (long)mutual, (long)self.batchFriendRemaining]];
+        }
+        double delay = 0.8 + Rand01() * 0.9;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self stepBatchAddFriends];
+        });
+    });
+}
+
+#pragma mark Tham gia nhóm
+
+- (void)joinGroupOnce {
+    [self tapOnce:^BOOL(NSString *l) { return IsJoinGroupLabel(l); }
+        notFound:@"Không thấy nút Tham gia trên màn hình" done:@"Đã bấm tham gia"
+          dayKey:@"fbq.gday" countKey:@"fbq.groups" limit:[Defs() integerForKey:@"fbq.glimit"]];
+}
+
+- (void)tapOnce:(BOOL (^)(NSString *))matcher notFound:(NSString *)notFound done:(NSString *)done
+         dayKey:(NSString *)dayKey countKey:(NSString *)countKey limit:(NSInteger)limit {
+    if (CountToday(dayKey, countKey) >= limit) {
+        [self toast:[NSString stringWithFormat:@"Đủ %ld lượt hôm nay", (long)limit]]; return;
+    }
+    UIWindow *win = HostWindow(); if (!win) return;
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
+
+    CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(100, 0, 60, 0));
+    UIView *best = nil; CGFloat bestY = CGFLOAT_MAX;
+    for (UIView *v in all) {
+        if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
+        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
+        if (!matcher(v.accessibilityLabel)) continue;
+        CGRect r = [v convertRect:v.bounds toView:win];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+        if (!CGRectContainsPoint(zone, c)) continue;
+        if (c.y < bestY) { bestY = c.y; best = v; }
+    }
+    if (!best) { [self toast:notFound]; return; }
+
+    NSString *before = best.accessibilityLabel;
+    BOOL ok = [best accessibilityActivate];
+    if (!ok && [best isKindOfClass:UIControl.class])
+        [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL changed = best.window == nil || best.hidden ||
+                       ![before isEqualToString:best.accessibilityLabel ?: @""];
+        if (changed) {
+            NSInteger n = CountToday(dayKey, countKey) + 1;
+            [Defs() setInteger:n forKey:countKey];
+            [self toast:[NSString stringWithFormat:@"%@ ✓ (%ld/%ld)", done, (long)n, (long)limit]];
+        } else {
+            [self toast:@"Đã bấm nhưng chưa đổi trạng thái"];
+        }
+        NSLog(@"[FBQ] tapOnce activate=%d changed=%d label=%@", ok, changed, before);
+    });
+}
+
+#pragma mark Like
+
+- (void)tryLike {
+    UIWindow *win = HostWindow(); if (!win) return;
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
+
+    CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(110, 0, 90, 0));
+    UIView *best = nil; CGFloat bestDist = CGFLOAT_MAX;
+    for (UIView *v in all) {
+        if (v == self.button) continue;
+        if (!(v.isAccessibilityElement || v.accessibilityIdentifier.length)) continue;
+        if (!IsLikeCandidate(v.accessibilityIdentifier, v.accessibilityLabel, v.accessibilityTraits)) continue;
+        CGRect r = [v convertRect:v.bounds toView:win];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+        if (!CGRectContainsPoint(zone, c)) continue;
+        CGFloat dist = fabs(c.y - CGRectGetMidY(win.bounds));
+        if (dist < bestDist) { bestDist = dist; best = v; }
+    }
+    if (!best) { [self toast:@"Không thấy nút Thích"]; return; }
+
+    NSString *before = best.accessibilityLabel;
+    BOOL ok = [best accessibilityActivate];
+    if (!ok && [best isKindOfClass:UIControl.class])
+        [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL changed = ![before isEqualToString:best.accessibilityLabel ?: @""] ||
+                       (best.accessibilityTraits & UIAccessibilityTraitSelected);
+        if (changed) {
+            BumpLikes();
+            [self toast:[NSString stringWithFormat:@"Đã Like ✓ (%ld/%ld)", (long)LikesToday(), (long)CfgLimit()]];
+        } else {
+            [self toast:@"Đã bấm nhưng chưa đổi trạng thái"];
+        }
+        NSLog(@"[FBQ] like activate=%d changed=%d label=%@", ok, changed, before);
+    });
+}
+
 @end
 
-%ctor {
-    @autoreleasepool {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                              object:nil
-                                                               queue:NSOperationQueue.mainQueue
-                                                          usingBlock:^(__unused NSNotification *note) {
-                FBQNScheduleInstall(0);
-            }];
-            FBQNScheduleInstall(0);
-        });
-    }
+#pragma mark - Entry
+
+__attribute__((constructor)) static void FBQInit(void) {
+    __block id obs = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            [NSNotificationCenter.defaultCenter removeObserver:obs];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [[FBQController shared] install];
+            });
+        }];
 }
