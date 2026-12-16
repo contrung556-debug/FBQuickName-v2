@@ -2,7 +2,54 @@
 // Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+
+#if __has_include("Profiles.h")
 #import "Profiles.h"
+#else
+static inline NSString *FBQCurrentProfile(void) {
+    NSString *p = [[NSUserDefaults standardUserDefaults] stringForKey:@"fbq.profile"];
+    return p.length ? p : @"default";
+}
+static inline NSArray<NSString *> *FBQProfileList(void) {
+    NSArray *list = [[NSUserDefaults standardUserDefaults] arrayForKey:@"fbq.profileList"];
+    return list.count ? list : @[FBQCurrentProfile()];
+}
+static inline NSString *FBQSanitizeProfileName(NSString *name) {
+    if (!name.length) return nil;
+    NSString *trimmed = [[name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789_-"];
+    if ([trimmed rangeOfCharacterFromSet:[allowed invertedSet]].location != NSNotFound) return nil;
+    return trimmed.length ? trimmed : nil;
+}
+static inline BOOL FBQCreateProfile(NSString *name) {
+    NSString *s = FBQSanitizeProfileName(name);
+    if (!s) return NO;
+    NSMutableArray *list = [NSMutableArray arrayWithArray:FBQProfileList()];
+    if (![list containsObject:s]) {
+        [list addObject:s];
+        [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"fbq.profileList"];
+    }
+    return YES;
+}
+static inline BOOL FBQSwitchProfile(NSString *name, NSString **error) {
+    NSString *s = FBQSanitizeProfileName(name);
+    if (!s) {
+        if (error) *error = @"Tên profile không hợp lệ";
+        return NO;
+    }
+    FBQCreateProfile(s);
+    [[NSUserDefaults standardUserDefaults] setObject:s forKey:@"fbq.profile"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    return YES;
+}
+static inline BOOL FBQDeleteProfile(NSString *name) {
+    if ([name isEqualToString:FBQCurrentProfile()]) return NO;
+    NSMutableArray *list = [NSMutableArray arrayWithArray:FBQProfileList()];
+    [list removeObject:name];
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"fbq.profileList"];
+    return YES;
+}
+#endif
 
 static double Rand01(void) { return arc4random_uniform(10000) / 10000.0; }
 
@@ -90,7 +137,6 @@ static CGFloat VisibleArea(UIWindow *win, CALayer *l) {
     return r.size.width * r.size.height;
 }
 
-// Player đang chiếm nhiều diện tích màn hình nhất
 static AVPlayer *VisiblePlayer(UIWindow *win) {
     NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
     CollectPlayerLayers(win.layer, ls);
@@ -109,7 +155,6 @@ static NSArray<NSString *> *Markers(void) {
     return @[@"được tài trợ", @"sponsored", @"gợi ý cho bạn", @"suggested for you", @"đề xuất cho bạn"];
 }
 
-// Chỉ xét nhãn ngắn nằm ở phần đầu bài viết để tránh ẩn nhầm bài có nội dung chứa chữ đó
 static BOOL HasMarker(UIView *v, UIView *cell, int depth) {
     if (depth > 40) return NO;
     NSString *l = v.accessibilityLabel;
@@ -172,7 +217,6 @@ static NSURL *WriteDump(UIView *skip) {
     NSUInteger count = 0;
     DumpView(w, 0, out, &count, skip);
 
-    // Danh sách player video (chỉ ghi scheme/host/path, bỏ query chứa token)
     [out appendString:@"\n== PLAYER LAYERS ==\n"];
     NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
     CollectPlayerLayers(w.layer, ls);
@@ -195,7 +239,6 @@ static NSURL *WriteDump(UIView *skip) {
 
 #pragma mark - Nhận diện nút Thích & Bạn chung
 
-// Nút Thích: id="cell-ufi-like-button", label dạng "Thích, 1.351 cảm xúc"
 static BOOL IsLikeCandidate(NSString *ident, NSString *label, UIAccessibilityTraits traits) {
     if (traits & UIAccessibilityTraitSelected) return NO;
     NSString *l = Norm(label);
