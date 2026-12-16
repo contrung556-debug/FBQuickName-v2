@@ -51,6 +51,7 @@ static void FBQNShowFillFailure(NSString *family, NSString *given);
 static void FBQNAutoContinue(void);
 
 static BOOL FBQNChainedBirthDateFlow = NO;
+static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.floating";
 
 @class FBQNPanelController;
 
@@ -325,9 +326,7 @@ static BOOL FBQNChainedBirthDateFlow = NO;
 
 @end
 
-#pragma mark - Floating entry point
-
-static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.floating";
+#pragma mark - Window helpers
 
 static UIViewController *FBQNTopController(UIViewController *controller) {
     if (!controller) return nil;
@@ -357,9 +356,28 @@ static UIWindow *FBQNKeyWindow(void) {
 #pragma clang diagnostic pop
 }
 
+static NSArray<UIWindow *> *FBQNAllWindows(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    UIApplication *app = UIApplication.sharedApplication;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *win in ((UIWindowScene *)scene).windows) {
+                if (!win.hidden && win.alpha > 0.01 && ![windows containsObject:win]) {
+                    [windows addObject:win];
+                }
+            }
+        }
+    }
+    UIWindow *key = FBQNKeyWindow();
+    if (key && !key.hidden && key.alpha > 0.01 && ![windows containsObject:key]) {
+        [windows addObject:key];
+    }
+    return windows;
+}
+
 #pragma mark - Auto fill
 
-// Bỏ dấu + chữ thường để so khớp nhãn: "Họ" -> "ho", "Tên" -> "ten"
 static NSString *FBQNFold(NSString *text) {
     if (text.length == 0) return @"";
     NSString *folded = [text stringByFoldingWithOptions:(NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch)
@@ -373,7 +391,6 @@ static void FBQNCollectTextFields(UIView *view, NSMutableArray<UITextField *> *r
     for (UIView *sub in view.subviews) FBQNCollectTextFields(sub, result);
 }
 
-// Gom các chuỗi mô tả của ô nhập (placeholder, accessibility...) để đoán đó là ô Họ hay Tên
 static NSArray<NSString *> *FBQNFieldLabels(UITextField *field) {
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     NSArray *raw = @[field.placeholder ?: @"",
@@ -407,7 +424,6 @@ static BOOL FBQNLabelsLookLikeGiven(NSArray<NSString *> *labels) {
 }
 
 static void FBQNSetText(UITextField *field, NSString *text) {
-    // Gõ qua insertText: để delegate và các sự kiện của Bloks chạy như gõ tay
     [field becomeFirstResponder];
     field.text = @"";
     [field sendActionsForControlEvents:UIControlEventEditingChanged];
@@ -434,7 +450,6 @@ static BOOL FBQNFillFacebookFields(NSString *family, NSString *given) {
         }
     }
 
-    // Chỉ điền khi tìm thấy ít nhất 1 ô khớp, tránh ghi nhầm vào ô khác
     if (!familyField && !givenField) return NO;
     if (familyField) FBQNSetText(familyField, family);
     if (givenField) FBQNSetText(givenField, given);
@@ -454,7 +469,7 @@ static void FBQNShowFillFailure(NSString *family, NSString *given) {
     [top presentViewController:alert animated:YES completion:nil];
 }
 
-#pragma mark - Auto continue
+#pragma mark - Auto continue & gesture helpers
 
 static UIView *FBQNFindViewWithLabels(UIView *root, NSArray<NSString *> *labels) {
     if (!root || root.hidden || root.alpha < 0.01) return nil;
@@ -469,7 +484,6 @@ static UIView *FBQNFindViewWithLabels(UIView *root, NSArray<NSString *> *labels)
     return nil;
 }
 
-// Liệt kê target/action của một gesture recognizer (đọc ivar riêng của UIKit)
 static void FBQNEnumerateGestureTargets(UIGestureRecognizer *gesture, void (^block)(id target, SEL action)) {
     NSArray *targets = nil;
     @try { targets = [gesture valueForKey:@"targets"]; } @catch (__unused NSException *e) {}
@@ -483,7 +497,6 @@ static void FBQNEnumerateGestureTargets(UIGestureRecognizer *gesture, void (^blo
     }
 }
 
-// Loại các gesture chắc chắn không phải bấm (kéo, vuốt, zoom...)
 static BOOL FBQNGestureLooksLikeTap(UIGestureRecognizer *gesture) {
     if (!gesture.enabled) return NO;
     NSString *name = NSStringFromClass(gesture.class);
@@ -505,7 +518,6 @@ static BOOL FBQNWalkTree(UIView *view, NSInteger depth, FBQNViewAction action) {
     return NO;
 }
 
-// Nút, các view con của nó, rồi tới 3 lớp view cha
 static BOOL FBQNWalkTreeAndParents(UIView *button, FBQNViewAction action) {
     if (FBQNWalkTree(button, 4, action)) return YES;
     UIView *parent = button.superview;
@@ -519,8 +531,6 @@ static BOOL FBQNWalkTreeAndParents(UIView *button, FBQNViewAction action) {
 
 static char kFBQNForcedStateKey;
 
-// Tạo lớp con của gesture để handler đọc được state/vị trí theo ý mình,
-// trong khi không đụng vào state machine thật của UIKit.
 static Class FBQNForcedClassFor(Class original) {
     NSString *name = [@"FBQNForced_" stringByAppendingString:NSStringFromClass(original)];
     Class existing = NSClassFromString(name);
@@ -556,7 +566,6 @@ static Class FBQNForcedClassFor(Class original) {
     return cls;
 }
 
-// Gọi target/action của gesture theo trình tự Began -> Ended như một lần chạm thật
 static BOOL FBQNDriveGesture(UIGestureRecognizer *gesture, BOOL withBegan) {
     NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
     FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
@@ -595,7 +604,6 @@ static BOOL FBQNDriveGesture(UIGestureRecognizer *gesture, BOOL withBegan) {
     return YES;
 }
 
-// Chỉ xử lý gesture kiểu chạm (Tap/Touch), bỏ qua long press, kéo, cuộn...
 static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
     for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
         if (!FBQNGestureLooksLikeTap(gesture)) continue;
@@ -606,7 +614,7 @@ static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
     return NO;
 }
 
-#pragma mark - Birth date chained flow
+#pragma mark - Birth date chained flow (deep scan)
 
 static NSDate *FBQNRandomBirthDate(void) {
     // Random năm sinh trong khoảng 1994 - 2005
@@ -643,19 +651,99 @@ static UIView *FBQNFindBirthDateView(UIView *root) {
     return nil;
 }
 
-static UIDatePicker *FBQNFindDatePicker(UIView *root) {
+static UITextField *FBQNFindBirthDateTextField(UIView *root) {
     if (!root || root.hidden || root.alpha < 0.01) return nil;
-    if ([root isKindOfClass:UIDatePicker.class]) return (UIDatePicker *)root;
+    if ([root isKindOfClass:UITextField.class]) {
+        NSString *folded = FBQNFold(root.accessibilityLabel);
+        if ([folded containsString:@"tuoi"] || [folded containsString:@"ngay sinh"] ||
+            [folded containsString:@"birthday"] || [folded containsString:@"date of birth"]) {
+            return (UITextField *)root;
+        }
+    }
     for (UIView *sub in root.subviews) {
-        UIDatePicker *found = FBQNFindDatePicker(sub);
+        UITextField *found = FBQNFindBirthDateTextField(sub);
         if (found) return found;
     }
     return nil;
 }
 
+static UIDatePicker *FBQNFindDatePickerInTree(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.01) return nil;
+    if ([root isKindOfClass:UIDatePicker.class]) return (UIDatePicker *)root;
+    for (UIView *sub in root.subviews) {
+        UIDatePicker *found = FBQNFindDatePickerInTree(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIDatePicker *FBQNFindDatePickerAcrossWindows(void) {
+    for (UIWindow *win in FBQNAllWindows()) {
+        UIDatePicker *found = FBQNFindDatePickerInTree(win);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static BOOL FBQNTriggerViewTap(UIView *view) {
+    if (!view || view.hidden || view.alpha < 0.01) return NO;
+
+    if ([view isKindOfClass:UIControl.class]) {
+        UIControl *ctrl = (UIControl *)view;
+        if (ctrl.enabled) {
+            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
+            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
+    }
+
+    if ([view accessibilityActivate]) return YES;
+    if (FBQNDriveViewGestures(view, YES)) return YES;
+    if (FBQNDriveViewGestures(view, NO)) return YES;
+
+    return NO;
+}
+
+static void FBQNCollectIntersectingViews(UIView *view, UIWindow *window, CGRect targetRect, NSMutableArray<UIView *> *out) {
+    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
+    if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return;
+
+    CGRect rectInWin = [view.superview convertRect:view.frame toView:window];
+    if (CGRectIntersectsRect(rectInWin, targetRect) &&
+        CGRectGetWidth(rectInWin) >= 4.0 &&
+        CGRectGetHeight(rectInWin) >= 4.0) {
+        [out addObject:view];
+    }
+
+    for (UIView *sub in view.subviews) {
+        FBQNCollectIntersectingViews(sub, window, targetRect, out);
+    }
+}
+
+static BOOL FBQNOpenBirthDatePickerDeep(void) {
+    CGRect dobRect = CGRectMake(16.0, 192.0, 343.0, 60.0);
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+
+    for (UIWindow *win in FBQNAllWindows()) {
+        UITextField *tf = FBQNFindBirthDateTextField(win);
+        if (tf) {
+            [candidates addObject:tf];
+            if (tf.superview) [candidates addObject:tf.superview];
+        }
+        FBQNCollectIntersectingViews(win, win, dobRect, candidates);
+    }
+
+    // Duyệt từ view sâu/nhỏ nhất trước (nơi Bloks thường gắn tap handler)
+    for (NSInteger i = (NSInteger)candidates.count - 1; i >= 0; i--) {
+        UIView *v = candidates[(NSUInteger)i];
+        if (FBQNTriggerViewTap(v)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
-    UIWindow *window = FBQNKeyWindow();
-    UIView *dobView = FBQNFindBirthDateView(window);
+    UIView *dobView = FBQNFindBirthDateView(FBQNKeyWindow());
     if (!dobView) {
         if (retriesLeft > 0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -665,14 +753,12 @@ static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
         return;
     }
 
-    // 1. Chạm mở bảng chọn ngày sinh
-    if (![dobView accessibilityActivate]) {
-        FBQNWalkTreeAndParents(dobView, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, YES); });
-    }
+    // 1. Quét sâu vùng [16,192 343x60] để bật bảng chọn ngày sinh
+    FBQNOpenBirthDatePickerDeep();
 
-    // 2. Chờ picker xuất hiện và gán ngày sinh ngẫu nhiên
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIDatePicker *picker = FBQNFindDatePicker(FBQNKeyWindow());
+    // 2. Chờ 0.9s cho picker mở hoàn tất rồi gán ngày sinh ngẫu nhiên
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIDatePicker *picker = FBQNFindDatePickerAcrossWindows();
         if (picker) {
             [picker setDate:FBQNRandomBirthDate() animated:YES];
             [picker sendActionsForControlEvents:UIControlEventValueChanged];
@@ -782,7 +868,6 @@ static void FBQNRunAttempts(UIView *button, NSArray<NSString *> *names, NSArray<
 
 static void FBQNAutoContinue(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // Hạ bàn phím để Facebook chốt giá trị các ô vừa nhập
         [FBQNKeyWindow() endEditing:YES];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIView *button = FBQNFindViewWithLabels(FBQNKeyWindow(), @[@"tiep", @"tiep tuc", @"next", @"continue"]);
