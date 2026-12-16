@@ -8,33 +8,40 @@ on:
 jobs:
   build:
     runs-on: macos-14
-    timeout-minutes: 30
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      THEOS: /Users/runner/theos
+      SDK_NAME: iPhoneOS16.5.sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Check and install only missing tools
+      - name: Install tools
         run: |
-          if ! command -v dpkg-deb >/dev/null 2>&1; then
-            brew install dpkg
-          fi
-          if ! command -v ldid >/dev/null 2>&1; then
-            brew install ldid
-          fi
-          dpkg-deb --version
-          ldid -h >/dev/null 2>&1 || true
+          command -v dpkg-deb >/dev/null || brew install dpkg
+          command -v ldid >/dev/null || brew install ldid
+
+      - name: Cache Theos
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-${{ runner.os }}-${{ env.SDK_NAME }}-v1
 
       - name: Install Theos
+        if: steps.theos-cache.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
-          rm -rf "$HOME/theos/sdks"
-          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+          rm -rf "$THEOS/sdks"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$THEOS/sdks"
+          git -C "$THEOS/sdks" sparse-checkout set "$SDK_NAME"
 
       - name: Build Debian package
-        run: |
-          export THEOS="$HOME/theos"
-          make clean package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+        run: make package -j$(sysctl -n hw.ncpu) THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
 
       - name: Upload deb artifact
         uses: actions/upload-artifact@v4
