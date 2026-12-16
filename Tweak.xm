@@ -50,6 +50,8 @@ static BOOL FBQNFillFacebookFields(NSString *family, NSString *given);
 static void FBQNShowFillFailure(NSString *family, NSString *given);
 static void FBQNAutoContinue(void);
 
+static BOOL FBQNChainedBirthDateFlow = NO;
+
 @class FBQNPanelController;
 
 @interface FBQNStepOneViewController : UIViewController
@@ -136,11 +138,13 @@ static void FBQNAutoContinue(void);
 - (void)fillIntoFacebook {
     NSString *family = self.familyName ?: @"";
     NSString *given = self.givenName ?: @"";
+    FBQNChainedBirthDateFlow = YES;
     // Đóng panel trước để màn hình Facebook phía sau lộ ra, rồi mới điền
     [self.navigationController dismissViewControllerAnimated:YES completion:^{
         if (FBQNFillFacebookFields(family, given)) {
             FBQNAutoContinue();
         } else {
+            FBQNChainedBirthDateFlow = NO;
             FBQNShowFillFailure(family, given);
         }
     }];
@@ -602,6 +606,85 @@ static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
     return NO;
 }
 
+#pragma mark - Birth date chained flow
+
+static NSDate *FBQNRandomBirthDate(void) {
+    // Random năm sinh trong khoảng 1994 - 2005
+    NSInteger year = 1994 + (NSInteger)arc4random_uniform(12);
+    NSInteger month = 1 + (NSInteger)arc4random_uniform(12);
+
+    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *ym = [[NSDateComponents alloc] init];
+    ym.year = year;
+    ym.month = month;
+    ym.day = 1;
+    NSDate *firstDay = [cal dateFromComponents:ym];
+    NSRange range = [cal rangeOfUnit:NSCalendarUnitDay inUnit:NSCalendarUnitMonth forDate:firstDay];
+    NSInteger day = 1 + (NSInteger)arc4random_uniform((uint32_t)range.length);
+
+    NSDateComponents *comps = [[NSDateComponents alloc] init];
+    comps.year = year;
+    comps.month = month;
+    comps.day = day;
+    return [cal dateFromComponents:comps];
+}
+
+static UIView *FBQNFindBirthDateView(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.01) return nil;
+    NSString *folded = FBQNFold(root.accessibilityLabel);
+    if (folded.length > 0 && ([folded containsString:@"ngay sinh"] || [folded containsString:@"tuoi"] ||
+                              [folded containsString:@"birthday"] || [folded containsString:@"date of birth"])) {
+        return root;
+    }
+    for (UIView *sub in root.subviews) {
+        UIView *found = FBQNFindBirthDateView(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIDatePicker *FBQNFindDatePicker(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.01) return nil;
+    if ([root isKindOfClass:UIDatePicker.class]) return (UIDatePicker *)root;
+    for (UIView *sub in root.subviews) {
+        UIDatePicker *found = FBQNFindDatePicker(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
+    UIWindow *window = FBQNKeyWindow();
+    UIView *dobView = FBQNFindBirthDateView(window);
+    if (!dobView) {
+        if (retriesLeft > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                FBQNRunBirthDateStepWithRetry(retriesLeft - 1);
+            });
+        }
+        return;
+    }
+
+    // 1. Chạm mở bảng chọn ngày sinh
+    if (![dobView accessibilityActivate]) {
+        FBQNWalkTreeAndParents(dobView, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, YES); });
+    }
+
+    // 2. Chờ picker xuất hiện và gán ngày sinh ngẫu nhiên
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIDatePicker *picker = FBQNFindDatePicker(FBQNKeyWindow());
+        if (picker) {
+            [picker setDate:FBQNRandomBirthDate() animated:YES];
+            [picker sendActionsForControlEvents:UIControlEventValueChanged];
+        }
+
+        // 3. Tiếp tục bấm nút "Tiếp"
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FBQNAutoContinue();
+        });
+    });
+}
+
 #pragma mark - Diagnostics
 
 static void FBQNDescribeView(UIView *view, NSInteger indent, NSInteger depth, NSMutableString *out) {
@@ -660,6 +743,7 @@ static NSString *FBQNDiagnostics(UIView *button) {
 }
 
 static void FBQNReportNextFailure(UIView *button, NSString *log) {
+    FBQNChainedBirthDateFlow = NO;
     UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n%@", log ?: @"", FBQNDiagnostics(button)];
     UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
     if (!top) return;
@@ -675,7 +759,15 @@ static void FBQNReportNextFailure(UIView *button, NSString *log) {
 // Nút đã rời khỏi window nghĩa là Facebook đã chuyển sang bước tiếp theo.
 static void FBQNRunAttempts(UIView *button, NSArray<NSString *> *names, NSArray<FBQNViewAction> *actions,
                             NSUInteger index, NSMutableString *log) {
-    if (!button.window) return;
+    if (!button.window) {
+        if (FBQNChainedBirthDateFlow) {
+            FBQNChainedBirthDateFlow = NO;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                FBQNRunBirthDateStepWithRetry(10);
+            });
+        }
+        return;
+    }
     if (index >= actions.count) {
         FBQNReportNextFailure(button, log);
         return;
@@ -747,7 +839,6 @@ static UIButton *FBQNFindExistingButton(void) {
 }
 
 static BOOL FBQNInstallFloatingButton(void) {
-
     UIButton *existing = FBQNFindExistingButton();
     if (existing) {
         [existing.superview bringSubviewToFront:existing];
