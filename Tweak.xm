@@ -43,10 +43,16 @@ static NSString *FBQNNormalize(NSString *text) {
                                                    range:NSMakeRange(0, trimmed.length)];
 }
 
+// Khai báo trước, định nghĩa ở phần "Auto fill" bên dưới
+static BOOL FBQNFillFacebookFields(NSString *family, NSString *given);
+static void FBQNShowFillFailure(NSString *family, NSString *given);
+
 @class FBQNPanelController;
 
 @interface FBQNStepOneViewController : UIViewController
 @property (nonatomic, copy) NSString *fullName;
+@property (nonatomic, copy) NSString *familyName;
+@property (nonatomic, copy) NSString *givenName;
 @end
 
 @interface FBQNPanelController : UIViewController
@@ -85,6 +91,17 @@ static NSString *FBQNNormalize(NSString *text) {
     nameLabel.textColor = [UIColor labelColor];
     [self.view addSubview:nameLabel];
 
+    UIButton *fill = [UIButton buttonWithType:UIButtonTypeSystem];
+    fill.translatesAutoresizingMaskIntoConstraints = NO;
+    fill.backgroundColor = [UIColor systemGreenColor];
+    fill.layer.cornerRadius = 11.0;
+    fill.clipsToBounds = YES;
+    [fill setTitle:@"ĐIỀN VÀO FACEBOOK" forState:UIControlStateNormal];
+    [fill setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    fill.titleLabel.font = [UIFont boldSystemFontOfSize:15.0];
+    [fill addTarget:self action:@selector(fillIntoFacebook) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:fill];
+
     UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
     back.translatesAutoresizingMaskIntoConstraints = NO;
     [back setTitle:@"QUAY LẠI" forState:UIControlStateNormal];
@@ -100,13 +117,28 @@ static NSString *FBQNNormalize(NSString *text) {
         [nameLabel.topAnchor constraintEqualToAnchor:caption.bottomAnchor constant:10.0],
         [nameLabel.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
         [nameLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24.0],
-        [back.topAnchor constraintEqualToAnchor:nameLabel.bottomAnchor constant:30.0],
+        [fill.topAnchor constraintEqualToAnchor:nameLabel.bottomAnchor constant:28.0],
+        [fill.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor],
+        [fill.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-24.0],
+        [fill.heightAnchor constraintEqualToConstant:46.0],
+        [back.topAnchor constraintEqualToAnchor:fill.bottomAnchor constant:14.0],
         [back.leadingAnchor constraintEqualToAnchor:heading.leadingAnchor]
     ]];
 }
 
 - (void)closeStep {
     [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (void)fillIntoFacebook {
+    NSString *family = self.familyName ?: @"";
+    NSString *given = self.givenName ?: @"";
+    // Đóng panel trước để màn hình Facebook phía sau lộ ra, rồi mới điền
+    [self.navigationController dismissViewControllerAnimated:YES completion:^{
+        if (!FBQNFillFacebookFields(family, given)) {
+            FBQNShowFillFailure(family, given);
+        }
+    }];
 }
 
 @end
@@ -272,6 +304,8 @@ static NSString *FBQNNormalize(NSString *text) {
 
     [self.view endEditing:YES];
     FBQNStepOneViewController *step = [[FBQNStepOneViewController alloc] init];
+    step.familyName = family;
+    step.givenName = given;
     step.fullName = [NSString stringWithFormat:@"%@ %@", family, given];
     [self.navigationController pushViewController:step animated:YES];
 }
@@ -312,6 +346,100 @@ static UIWindow *FBQNKeyWindow(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     return app.keyWindow;
 #pragma clang diagnostic pop
+}
+
+#pragma mark - Auto fill
+
+// Bỏ dấu + chữ thường để so khớp nhãn: "Họ" -> "ho", "Tên" -> "ten"
+static NSString *FBQNFold(NSString *text) {
+    if (text.length == 0) return @"";
+    NSString *folded = [text stringByFoldingWithOptions:(NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch)
+                                                 locale:[NSLocale localeWithLocaleIdentifier:@"en_US"]];
+    return [folded stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static void FBQNCollectTextFields(UIView *view, NSMutableArray<UITextField *> *result) {
+    if (!view || view.hidden || view.alpha < 0.01) return;
+    if ([view isKindOfClass:UITextField.class]) [result addObject:(UITextField *)view];
+    for (UIView *sub in view.subviews) FBQNCollectTextFields(sub, result);
+}
+
+// Gom các chuỗi mô tả của ô nhập (placeholder, accessibility...) để đoán đó là ô Họ hay Tên
+static NSArray<NSString *> *FBQNFieldLabels(UITextField *field) {
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    NSArray *raw = @[field.placeholder ?: @"",
+                     field.accessibilityLabel ?: @"",
+                     field.accessibilityIdentifier ?: @"",
+                     field.attributedPlaceholder.string ?: @""];
+    for (NSString *item in raw) {
+        NSString *folded = FBQNFold(item);
+        if (folded.length > 0) [labels addObject:folded];
+    }
+    return labels;
+}
+
+static BOOL FBQNLabelsLookLikeFamily(NSArray<NSString *> *labels) {
+    for (NSString *l in labels) {
+        if ([l isEqualToString:@"ho"] ||
+            [l containsString:@"surname"] || [l containsString:@"last name"] ||
+            [l containsString:@"family name"] || [l containsString:@"last_name"] ||
+            [l containsString:@"lastname"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL FBQNLabelsLookLikeGiven(NSArray<NSString *> *labels) {
+    for (NSString *l in labels) {
+        if ([l isEqualToString:@"ten"] ||
+            [l containsString:@"first name"] || [l containsString:@"given name"] ||
+            [l containsString:@"first_name"] || [l containsString:@"firstname"]) return YES;
+    }
+    return NO;
+}
+
+static void FBQNSetText(UITextField *field, NSString *text) {
+    field.text = text;
+    // Báo cho app biết nội dung đã đổi (để cập nhật validation, nút Tiếp tục...)
+    [field sendActionsForControlEvents:UIControlEventEditingChanged];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidChangeNotification object:field];
+}
+
+static BOOL FBQNFillFacebookFields(NSString *family, NSString *given) {
+    UIWindow *window = FBQNKeyWindow();
+    if (!window) return NO;
+
+    NSMutableArray<UITextField *> *fields = [NSMutableArray array];
+    FBQNCollectTextFields(window, fields);
+
+    UITextField *familyField = nil;
+    UITextField *givenField = nil;
+    for (UITextField *field in fields) {
+        NSArray<NSString *> *labels = FBQNFieldLabels(field);
+        if (!familyField && FBQNLabelsLookLikeFamily(labels)) {
+            familyField = field;
+        } else if (!givenField && FBQNLabelsLookLikeGiven(labels)) {
+            givenField = field;
+        }
+    }
+
+    // Chỉ điền khi tìm thấy ít nhất 1 ô khớp, tránh ghi nhầm vào ô khác
+    if (!familyField && !givenField) return NO;
+    if (familyField) FBQNSetText(familyField, family);
+    if (givenField) FBQNSetText(givenField, given);
+    return YES;
+}
+
+static void FBQNShowFillFailure(NSString *family, NSString *given) {
+    NSString *full = [NSString stringWithFormat:@"%@ %@", family, given];
+    UIPasteboard.generalPasteboard.string = full;
+
+    UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
+    if (!top) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Không tìm thấy ô nhập"
+                                                                   message:@"Hãy mở màn hình nhập họ tên của Facebook rồi thử lại. Họ tên đã được sao chép vào clipboard để bạn dán thủ công."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
+    [top presentViewController:alert animated:YES completion:nil];
 }
 
 static void FBQNOpenPanel(void) {

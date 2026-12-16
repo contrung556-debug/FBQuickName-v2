@@ -1,9 +1,9 @@
 Package: com.contrung556.fbquickname
 Name: FBQuickName
-Version: 3.0.0
+Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: Floating Vietnamese name helper panel for Facebook.
-Maintainer: FBQuickName
-Author: FBQuickName
+Description: Tạo và điền nhanh họ tên Việt Nam cho Facebook
+Maintainer: contrung556
+Author: contrung556
 Section: Tweaks
 Depends: mobilesubstrate
