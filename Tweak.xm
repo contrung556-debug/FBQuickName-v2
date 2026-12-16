@@ -45,7 +45,7 @@ static NSString *FBQNNormalize(NSString *text) {
                                                    range:NSMakeRange(0, trimmed.length)];
 }
 
-// Khai báo trước, định nghĩa ở phần "Auto fill" bên dưới
+// Khai báo trước
 static BOOL FBQNFillFacebookFields(NSString *family, NSString *given);
 static void FBQNShowFillFailure(NSString *family, NSString *given);
 static void FBQNAutoContinue(void);
@@ -140,7 +140,6 @@ static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.flo
     NSString *family = self.familyName ?: @"";
     NSString *given = self.givenName ?: @"";
     FBQNChainedBirthDateFlow = YES;
-    // Đóng panel trước để màn hình Facebook phía sau lộ ra, rồi mới điền
     [self.navigationController dismissViewControllerAnimated:YES completion:^{
         if (FBQNFillFacebookFields(family, given)) {
             FBQNAutoContinue();
@@ -614,7 +613,7 @@ static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
     return NO;
 }
 
-#pragma mark - Birth date chained flow (deep scan)
+#pragma mark - Direct wheel scrolling & birth date step
 
 static NSDate *FBQNRandomBirthDate(void) {
     // Random năm sinh trong khoảng 1994 - 2005
@@ -667,24 +666,6 @@ static UITextField *FBQNFindBirthDateTextField(UIView *root) {
     return nil;
 }
 
-static UIDatePicker *FBQNFindDatePickerInTree(UIView *root) {
-    if (!root || root.hidden || root.alpha < 0.01) return nil;
-    if ([root isKindOfClass:UIDatePicker.class]) return (UIDatePicker *)root;
-    for (UIView *sub in root.subviews) {
-        UIDatePicker *found = FBQNFindDatePickerInTree(sub);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static UIDatePicker *FBQNFindDatePickerAcrossWindows(void) {
-    for (UIWindow *win in FBQNAllWindows()) {
-        UIDatePicker *found = FBQNFindDatePickerInTree(win);
-        if (found) return found;
-    }
-    return nil;
-}
-
 static BOOL FBQNTriggerViewTap(UIView *view) {
     if (!view || view.hidden || view.alpha < 0.01) return NO;
 
@@ -732,7 +713,6 @@ static BOOL FBQNOpenBirthDatePickerDeep(void) {
         FBQNCollectIntersectingViews(win, win, dobRect, candidates);
     }
 
-    // Duyệt từ view sâu/nhỏ nhất trước (nơi Bloks thường gắn tap handler)
     for (NSInteger i = (NSInteger)candidates.count - 1; i >= 0; i--) {
         UIView *v = candidates[(NSUInteger)i];
         if (FBQNTriggerViewTap(v)) {
@@ -740,6 +720,196 @@ static BOOL FBQNOpenBirthDatePickerDeep(void) {
         }
     }
     return NO;
+}
+
+static UIPickerView *FBQNFindPickerViewInTree(UIView *root) {
+    if (!root || root.hidden || root.alpha < 0.01) return nil;
+    if ([root isKindOfClass:UIPickerView.class]) return (UIPickerView *)root;
+    for (UIView *sub in root.subviews) {
+        UIPickerView *found = FBQNFindPickerViewInTree(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIPickerView *FBQNFindPickerViewAcrossWindows(void) {
+    for (UIWindow *win in FBQNAllWindows()) {
+        UIPickerView *found = FBQNFindPickerViewInTree(win);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static BOOL FBQNTrySelectStandardPickerDate(NSDate *date) {
+    UIPickerView *picker = FBQNFindPickerViewAcrossWindows();
+    if (!picker || picker.numberOfComponents < 3) return NO;
+
+    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay)
+                                     fromDate:date];
+
+    NSArray<NSNumber *> *targets = @[@(comps.day), @(comps.month), @(comps.year)];
+    for (NSInteger comp = 0; comp < MIN(picker.numberOfComponents, 3); comp++) {
+        NSInteger rows = [picker numberOfRowsInComponent:comp];
+        NSInteger targetVal = targets[(NSUInteger)comp].integerValue;
+        NSInteger bestRow = NSNotFound;
+
+        for (NSInteger r = 0; r < rows; r++) {
+            NSString *title = nil;
+            if ([picker.delegate respondsToSelector:@selector(pickerView:titleForRow:forComponent:)]) {
+                title = [picker.delegate pickerView:picker titleForRow:r forComponent:comp];
+            }
+            if (!title) {
+                UIView *v = [picker viewForRow:r forComponent:comp];
+                if ([v isKindOfClass:UILabel.class]) title = ((UILabel *)v).text;
+            }
+            NSInteger num = title.integerValue;
+            if (num == targetVal || [title containsString:[NSString stringWithFormat:@"%ld", (long)targetVal]]) {
+                bestRow = r;
+                break;
+            }
+        }
+
+        if (bestRow != NSNotFound) {
+            [picker selectRow:bestRow inComponent:comp animated:YES];
+            if ([picker.delegate respondsToSelector:@selector(pickerView:didSelectRow:inComponent:)]) {
+                [picker.delegate pickerView:picker didSelectRow:bestRow inComponent:comp];
+            }
+        }
+    }
+    return YES;
+}
+
+static void FBQNCollectScrollViewsInRect(UIView *view, UIWindow *win, CGRect rect, NSMutableArray<UIScrollView *> *out) {
+    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
+    if ([view isKindOfClass:UIScrollView.class]) {
+        CGRect f = [view.superview convertRect:view.frame toView:win];
+        if (CGRectIntersectsRect(f, rect)) {
+            [out addObject:(UIScrollView *)view];
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        FBQNCollectScrollViewsInRect(sub, win, rect, out);
+    }
+}
+
+static void FBQNDrivePanGesturesInRect(UIView *view, UIWindow *win, CGRect rect, CGPoint delta) {
+    if (!view || view.hidden || view.alpha < 0.01 || !view.superview) return;
+    CGRect f = [view.superview convertRect:view.frame toView:win];
+    if (CGRectIntersectsRect(f, rect)) {
+        for (UIGestureRecognizer *g in [view.gestureRecognizers copy]) {
+            if ([g isKindOfClass:UIPanGestureRecognizer.class] && g.enabled) {
+                NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
+                FBQNEnumerateGestureTargets(g, ^(id target, SEL action) {
+                    [pairs addObject:@[target, NSStringFromSelector(action)]];
+                });
+                if (pairs.count > 0) {
+                    Class original = object_getClass(g);
+                    Class forced = FBQNForcedClassFor(original);
+                    if (forced) {
+                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, @(UIGestureRecognizerStateChanged), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        UIPanGestureRecognizer *pan = (UIPanGestureRecognizer *)g;
+                        object_setClass(g, forced);
+                        [pan setTranslation:delta inView:win];
+                        for (NSArray *pair in pairs) {
+                            id target = pair[0];
+                            SEL action = NSSelectorFromString(pair[1]);
+                            if ([target respondsToSelector:action]) {
+                                ((void (*)(id, SEL, id))objc_msgSend)(target, action, g);
+                            }
+                        }
+                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, @(UIGestureRecognizerStateEnded), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        for (NSArray *pair in pairs) {
+                            id target = pair[0];
+                            SEL action = NSSelectorFromString(pair[1]);
+                            if ([target respondsToSelector:action]) {
+                                ((void (*)(id, SEL, id))objc_msgSend)(target, action, g);
+                            }
+                        }
+                        object_setClass(g, original);
+                        objc_setAssociatedObject(g, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
+                }
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        FBQNDrivePanGesturesInRect(sub, win, rect, delta);
+    }
+}
+
+static void FBQNStepColumnScroll(CGFloat colX, CGFloat dyPerStep, NSInteger stepsLeft, void (^done)(void)) {
+    if (stepsLeft <= 0) {
+        if (done) done();
+        return;
+    }
+
+    UIWindow *win = FBQNKeyWindow();
+    CGRect colRect = CGRectMake(colX - 35.0, 440.0, 70.0, 220.0);
+    NSMutableArray<UIScrollView *> *scrolls = [NSMutableArray array];
+    for (UIWindow *w in FBQNAllWindows()) {
+        FBQNCollectScrollViewsInRect(w, w, colRect, scrolls);
+    }
+
+    BOOL movedAny = NO;
+    for (UIScrollView *sv in scrolls) {
+        CGPoint nextOffset = CGPointMake(sv.contentOffset.x, sv.contentOffset.y - dyPerStep);
+        [sv setContentOffset:nextOffset animated:YES];
+        if ([sv.delegate respondsToSelector:@selector(scrollViewDidScroll:)]) {
+            [sv.delegate scrollViewDidScroll:sv];
+        }
+        if ([sv.delegate respondsToSelector:@selector(scrollViewDidEndDragging:willDecelerate:)]) {
+            [sv.delegate scrollViewDidEndDragging:sv willDecelerate:YES];
+        }
+        if ([sv.delegate respondsToSelector:@selector(scrollViewDidEndDecelerating:)]) {
+            [sv.delegate scrollViewDidEndDecelerating:sv];
+        }
+        movedAny = YES;
+    }
+
+    if (!movedAny && win) {
+        for (UIWindow *w in FBQNAllWindows()) {
+            FBQNDrivePanGesturesInRect(w, w, colRect, CGPointMake(0.0, dyPerStep));
+        }
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        FBQNStepColumnScroll(colX, dyPerStep, stepsLeft - 1, done);
+    });
+}
+
+static void FBQNSelectRandomBirthDateViaWheel(NSDate *targetDate, void (^completion)(void)) {
+    if (FBQNTrySelectStandardPickerDate(targetDate)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (completion) completion();
+        });
+        return;
+    }
+
+    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *comps = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay)
+                                     fromDate:targetDate];
+
+    NSInteger yearDiff = MAX(21, MIN(32, 2026 - comps.year));
+    NSInteger yearSteps = MAX(6, yearDiff / 2);
+    NSInteger monthSteps = MAX(1, (NSInteger)labs(comps.month - 12) / 2);
+    NSInteger daySteps = MAX(1, (NSInteger)labs(comps.day - 16) / 3);
+
+    CGFloat monthDy = (comps.month < 12) ? 55.0 : -55.0;
+    CGFloat dayDy = (comps.day < 16) ? 55.0 : -55.0;
+
+    // 1. Cuộn cột Năm (x ≈ 285)
+    FBQNStepColumnScroll(285.0, 95.0, yearSteps, ^{
+        // 2. Cuộn cột Tháng (x ≈ 187)
+        FBQNStepColumnScroll(187.0, monthDy, monthSteps, ^{
+            // 3. Cuộn cột Ngày (x ≈ 90)
+            FBQNStepColumnScroll(90.0, dayDy, daySteps, ^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (completion) completion();
+                });
+            });
+        });
+    });
 }
 
 static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
@@ -756,16 +926,11 @@ static void FBQNRunBirthDateStepWithRetry(NSInteger retriesLeft) {
     // 1. Quét sâu vùng [16,192 343x60] để bật bảng chọn ngày sinh
     FBQNOpenBirthDatePickerDeep();
 
-    // 2. Chờ 0.9s cho picker mở hoàn tất rồi gán ngày sinh ngẫu nhiên
+    // 2. Chờ 0.9s cho picker mở hoàn tất rồi cuộn trực tiếp bánh xe
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIDatePicker *picker = FBQNFindDatePickerAcrossWindows();
-        if (picker) {
-            [picker setDate:FBQNRandomBirthDate() animated:YES];
-            [picker sendActionsForControlEvents:UIControlEventValueChanged];
-        }
-
-        // 3. Tiếp tục bấm nút "Tiếp"
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSDate *randomDOB = FBQNRandomBirthDate();
+        FBQNSelectRandomBirthDateViaWheel(randomDOB, ^{
+            // 3. Tiếp tục bấm nút "Tiếp"
             FBQNAutoContinue();
         });
     });
@@ -841,8 +1006,6 @@ static void FBQNReportNextFailure(UIView *button, NSString *log) {
     [top presentViewController:alert animated:YES completion:nil];
 }
 
-// Thử từng cách; sau mỗi cách kiểm tra nút cũ còn trên màn hình không.
-// Nút đã rời khỏi window nghĩa là Facebook đã chuyển sang bước tiếp theo.
 static void FBQNRunAttempts(UIView *button, NSArray<NSString *> *names, NSArray<FBQNViewAction> *actions,
                             NSUInteger index, NSMutableString *log) {
     if (!button.window) {
