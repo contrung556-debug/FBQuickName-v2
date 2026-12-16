@@ -490,51 +490,6 @@ static BOOL FBQNGestureLooksLikeTap(UIGestureRecognizer *gesture) {
     return YES;
 }
 
-static BOOL FBQNFireTapRecognizers(UIView *view) {
-    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
-        if (!FBQNGestureLooksLikeTap(gesture)) continue;
-        __block BOOL fired = NO;
-        FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
-            if (fired || ![target respondsToSelector:action]) return;
-            ((void (*)(id, SEL, id))objc_msgSend)(target, action, gesture);
-            fired = YES;
-        });
-        if (fired) return YES;
-    }
-    return NO;
-}
-
-static BOOL FBQNControlHasTouchUpAction(UIControl *control) {
-    for (id item in control.allTargets) {
-        id target = (item == (id)NSNull.null) ? nil : item;
-        if ([control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside].count > 0) return YES;
-    }
-    return NO;
-}
-
-// Đặt trạng thái Ended cho tap gesture để handler nào kiểm tra state vẫn chạy đúng
-static BOOL FBQNSetGestureEnded(UIView *view) {
-    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
-        if (!FBQNGestureLooksLikeTap(gesture)) continue;
-        __block BOOL hasTarget = NO;
-        FBQNEnumerateGestureTargets(gesture, ^(__unused id target, __unused SEL action) { hasTarget = YES; });
-        if (!hasTarget) continue;
-        @try {
-            [gesture setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"];
-            return YES;
-        } @catch (__unused NSException *e) {}
-    }
-    return NO;
-}
-
-static BOOL FBQNFireControl(UIView *view) {
-    if (![view isKindOfClass:UIControl.class] || [view isKindOfClass:UITextField.class]) return NO;
-    UIControl *control = (UIControl *)view;
-    if (!control.enabled || !FBQNControlHasTouchUpAction(control)) return NO;
-    [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-    return YES;
-}
-
 typedef BOOL (^FBQNViewAction)(UIView *view);
 
 static BOOL FBQNWalkTree(UIView *view, NSInteger depth, FBQNViewAction action) {
@@ -556,17 +511,93 @@ static BOOL FBQNWalkTreeAndParents(UIView *button, FBQNViewAction action) {
     return NO;
 }
 
-// Giả lập bấm phím Return trên ô "Tên" (nhiều form gửi luôn khi bấm Return)
-static BOOL FBQNReturnKeyOnGivenField(void) {
-    NSMutableArray<UITextField *> *fields = [NSMutableArray array];
-    FBQNCollectTextFields(FBQNKeyWindow(), fields);
-    for (UITextField *field in fields) {
-        if (!FBQNLabelsLookLikeGiven(FBQNFieldLabels(field))) continue;
-        id<UITextFieldDelegate> delegate = field.delegate;
-        if ([delegate respondsToSelector:@selector(textFieldShouldReturn:)]) {
-            [delegate textFieldShouldReturn:field];
-            return YES;
+#pragma mark - Gesture driving
+
+static char kFBQNForcedStateKey;
+
+// Tạo lớp con của gesture để handler đọc được state/vị trí theo ý mình,
+// trong khi không đụng vào state machine thật của UIKit.
+static Class FBQNForcedClassFor(Class original) {
+    NSString *name = [@"FBQNForced_" stringByAppendingString:NSStringFromClass(original)];
+    Class existing = NSClassFromString(name);
+    if (existing) return existing;
+    Class cls = objc_allocateClassPair(original, name.UTF8String, 0);
+    if (!cls) return Nil;
+
+    IMP stateIMP = imp_implementationWithBlock(^NSInteger(id me) {
+        return [objc_getAssociatedObject(me, &kFBQNForcedStateKey) integerValue];
+    });
+    class_addMethod(cls, @selector(state), stateIMP, "q@:");
+
+    IMP countIMP = imp_implementationWithBlock(^NSUInteger(__unused id me) { return 1; });
+    class_addMethod(cls, @selector(numberOfTouches), countIMP, "Q@:");
+
+    IMP locationIMP = imp_implementationWithBlock(^CGPoint(UIGestureRecognizer *me, UIView *target) {
+        UIView *base = me.view;
+        if (!base) return CGPointZero;
+        CGPoint center = CGPointMake(CGRectGetMidX(base.bounds), CGRectGetMidY(base.bounds));
+        return target ? [base convertPoint:center toView:target] : center;
+    });
+    class_addMethod(cls, @selector(locationInView:), locationIMP, "{CGPoint=dd}@:@");
+
+    IMP touchLocationIMP = imp_implementationWithBlock(^CGPoint(UIGestureRecognizer *me, __unused NSUInteger index, UIView *target) {
+        UIView *base = me.view;
+        if (!base) return CGPointZero;
+        CGPoint center = CGPointMake(CGRectGetMidX(base.bounds), CGRectGetMidY(base.bounds));
+        return target ? [base convertPoint:center toView:target] : center;
+    });
+    class_addMethod(cls, @selector(locationOfTouch:inView:), touchLocationIMP, "{CGPoint=dd}@:Q@");
+
+    objc_registerClassPair(cls);
+    return cls;
+}
+
+// Gọi target/action của gesture theo trình tự Began -> Ended như một lần chạm thật
+static BOOL FBQNDriveGesture(UIGestureRecognizer *gesture, BOOL withBegan) {
+    NSMutableArray<NSArray *> *pairs = [NSMutableArray array];
+    FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
+        [pairs addObject:@[target, NSStringFromSelector(action)]];
+    });
+    if (pairs.count == 0) return NO;
+
+    Class original = object_getClass(gesture);
+    Class forced = FBQNForcedClassFor(original);
+    if (!forced) return NO;
+
+    void (^fire)(NSInteger) = ^(NSInteger state) {
+        objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, @(state), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (NSArray *pair in pairs) {
+            id target = pair[0];
+            SEL action = NSSelectorFromString(pair[1]);
+            if ([target respondsToSelector:action]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(target, action, gesture);
+            }
         }
+    };
+
+    object_setClass(gesture, forced);
+    if (withBegan) {
+        fire(UIGestureRecognizerStateBegan);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fire(UIGestureRecognizerStateEnded);
+            object_setClass(gesture, original);
+            objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        });
+    } else {
+        fire(UIGestureRecognizerStateEnded);
+        object_setClass(gesture, original);
+        objc_setAssociatedObject(gesture, &kFBQNForcedStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return YES;
+}
+
+// Chỉ xử lý gesture kiểu chạm (Tap/Touch), bỏ qua long press, kéo, cuộn...
+static BOOL FBQNDriveViewGestures(UIView *view, BOOL withBegan) {
+    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
+        if (!FBQNGestureLooksLikeTap(gesture)) continue;
+        NSString *name = NSStringFromClass(gesture.class);
+        if (![name containsString:@"Tap"] && ![name containsString:@"Touch"]) continue;
+        if (FBQNDriveGesture(gesture, withBegan)) return YES;
     }
     return NO;
 }
@@ -667,14 +698,11 @@ static void FBQNAutoContinue(void) {
                 FBQNReportNextFailure(nil, @"- không tìm thấy view có nhãn Tiếp/Next\n");
                 return;
             }
-            NSArray<NSString *> *names = @[@"accessibilityActivate", @"gesture (đặt state)", @"gesture (gọi action)",
-                                           @"UIControl", @"phím Return"];
+            NSArray<NSString *> *names = @[@"accessibilityActivate", @"gesture Began→Ended", @"gesture Ended"];
             NSArray<FBQNViewAction> *actions = @[
                 ^BOOL(UIView *v) { return [v accessibilityActivate]; },
-                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNSetGestureEnded(x); }); },
-                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNFireTapRecognizers(x); }); },
-                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNFireControl(x); }); },
-                ^BOOL(__unused UIView *v) { return FBQNReturnKeyOnGivenField(); }
+                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, YES); }); },
+                ^BOOL(UIView *v) { return FBQNWalkTreeAndParents(v, ^BOOL(UIView *x) { return FBQNDriveViewGestures(x, NO); }); }
             ];
             FBQNRunAttempts(button, names, actions, 0, [NSMutableString string]);
         });
