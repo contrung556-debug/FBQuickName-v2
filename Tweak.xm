@@ -1,4 +1,6 @@
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 #pragma mark - Vietnamese name data
 
@@ -46,6 +48,7 @@ static NSString *FBQNNormalize(NSString *text) {
 // Khai báo trước, định nghĩa ở phần "Auto fill" bên dưới
 static BOOL FBQNFillFacebookFields(NSString *family, NSString *given);
 static void FBQNShowFillFailure(NSString *family, NSString *given);
+static void FBQNAutoContinue(void);
 
 @class FBQNPanelController;
 
@@ -135,7 +138,9 @@ static void FBQNShowFillFailure(NSString *family, NSString *given);
     NSString *given = self.givenName ?: @"";
     // Đóng panel trước để màn hình Facebook phía sau lộ ra, rồi mới điền
     [self.navigationController dismissViewControllerAnimated:YES completion:^{
-        if (!FBQNFillFacebookFields(family, given)) {
+        if (FBQNFillFacebookFields(family, given)) {
+            FBQNAutoContinue();
+        } else {
             FBQNShowFillFailure(family, given);
         }
     }];
@@ -398,8 +403,11 @@ static BOOL FBQNLabelsLookLikeGiven(NSArray<NSString *> *labels) {
 }
 
 static void FBQNSetText(UITextField *field, NSString *text) {
-    field.text = text;
-    // Báo cho app biết nội dung đã đổi (để cập nhật validation, nút Tiếp tục...)
+    // Gõ qua insertText: để delegate và các sự kiện của Bloks chạy như gõ tay
+    [field becomeFirstResponder];
+    field.text = @"";
+    [field sendActionsForControlEvents:UIControlEventEditingChanged];
+    [field insertText:text];
     [field sendActionsForControlEvents:UIControlEventEditingChanged];
     [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidChangeNotification object:field];
 }
@@ -442,6 +450,84 @@ static void FBQNShowFillFailure(NSString *family, NSString *given) {
     [top presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark - Auto continue
+
+static UIView *FBQNFindViewWithLabels(UIView *root, NSArray<NSString *> *labels) {
+    if (!root || root.hidden || root.alpha < 0.01) return nil;
+    if (![root isKindOfClass:UITextField.class]) {
+        NSString *folded = FBQNFold(root.accessibilityLabel);
+        if (folded.length > 0 && [labels containsObject:folded]) return root;
+    }
+    for (UIView *sub in root.subviews) {
+        UIView *found = FBQNFindViewWithLabels(sub, labels);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// Gọi trực tiếp target/action của các tap gesture trên view (nút của Bloks không phải UIControl)
+static BOOL FBQNFireTapRecognizers(UIView *view) {
+    BOOL fired = NO;
+    for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
+        if (![gesture isKindOfClass:UITapGestureRecognizer.class] || !gesture.enabled) continue;
+        NSArray *targets = nil;
+        @try { targets = [gesture valueForKey:@"targets"]; } @catch (__unused NSException *e) {}
+        for (id wrapper in targets) {
+            Ivar targetIvar = class_getInstanceVariable([wrapper class], "_target");
+            Ivar actionIvar = class_getInstanceVariable([wrapper class], "_action");
+            if (!targetIvar || !actionIvar) continue;
+            id target = object_getIvar(wrapper, targetIvar);
+            SEL action = *(SEL *)((uint8_t *)(__bridge void *)wrapper + ivar_getOffset(actionIvar));
+            if (!target || !action || ![target respondsToSelector:action]) continue;
+            ((void (*)(id, SEL, id))objc_msgSend)(target, action, gesture);
+            fired = YES;
+        }
+    }
+    return fired;
+}
+
+static BOOL FBQNFireTapInTree(UIView *view, NSInteger depth) {
+    if (FBQNFireTapRecognizers(view)) return YES;
+    if (depth <= 0) return NO;
+    for (UIView *sub in view.subviews) {
+        if (FBQNFireTapInTree(sub, depth - 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL FBQNTapNextButton(void) {
+    UIWindow *window = FBQNKeyWindow();
+    if (!window) return NO;
+    UIView *button = FBQNFindViewWithLabels(window, @[@"tiep", @"tiep tuc", @"next", @"continue"]);
+    if (!button) return NO;
+
+    if ([button accessibilityActivate]) return YES;
+    if (FBQNFireTapInTree(button, 3)) return YES;
+
+    UIView *parent = button.superview;
+    for (NSInteger i = 0; i < 2 && parent; i++, parent = parent.superview) {
+        if (FBQNFireTapRecognizers(parent)) return YES;
+    }
+    return NO;
+}
+
+static void FBQNAutoContinue(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Hạ bàn phím để Facebook chốt giá trị các ô vừa nhập
+        [FBQNKeyWindow() endEditing:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (FBQNTapNextButton()) return;
+            UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
+            if (!top) return;
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đã điền xong"
+                                                                           message:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé."
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
+            [top presentViewController:alert animated:YES completion:nil];
+        });
+    });
+}
+
 static void FBQNOpenPanel(void) {
     UIWindow *window = FBQNKeyWindow();
     UIViewController *top = FBQNTopController(window.rootViewController);
@@ -480,7 +566,6 @@ static UIButton *FBQNFindExistingButton(void) {
 }
 
 static BOOL FBQNInstallFloatingButton(void) {
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return YES;
 
     UIButton *existing = FBQNFindExistingButton();
     if (existing) {
@@ -552,7 +637,6 @@ static void FBQNScheduleInstall(NSInteger attempt) {
 
 %ctor {
     @autoreleasepool {
-        if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                               object:nil
