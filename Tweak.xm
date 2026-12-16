@@ -6,27 +6,41 @@ static NSArray<NSString *> *FBQNSurnames(void) {
     return @[@"Nguyễn", @"Trần", @"Lê", @"Phạm", @"Hoàng", @"Huỳnh", @"Phan", @"Vũ", @"Võ", @"Đặng",
              @"Bùi", @"Đỗ", @"Hồ", @"Ngô", @"Dương", @"Lý", @"Đào", @"Đinh", @"Trịnh", @"Mai",
              @"Cao", @"Tạ", @"Lâm", @"Châu", @"Tô", @"Chu", @"Quách", @"Hà", @"Tăng", @"Thái",
-             @"Kiều", @"La", @"Lưu", @"Mạc", @"Ông", @"Triệu", @"Từ", @"Vương", @"Tôn", @"Phùng"];
+             @"Kiều", @"La", @"Lưu", @"Mạc", @"Triệu", @"Từ", @"Vương", @"Tôn", @"Phùng"];
 }
 
-static NSArray<NSString *> *FBQNMiddles(void) {
-    return @[@"Văn", @"Thị", @"Hữu", @"Đức", @"Minh", @"Ngọc", @"Thanh", @"Quốc", @"Gia", @"Hoàng",
-             @"Tuấn", @"Anh", @"Khánh", @"Phúc", @"Bảo", @"Xuân", @"Trọng", @"Nhật", @"Thiên", @"Đình",
-             @"Công", @"Thành", @"Kim", @"Mỹ", @"Diệu", @"Thùy", @"Phương", @"Quỳnh", @"Tấn", @"Đăng",
-             @"Mạnh", @"Hải", @"Trung", @"Chí", @"Tường"];
+static NSArray<NSString *> *FBQNMaleMiddles(void) {
+    return @[@"Văn", @"Hữu", @"Đức", @"Quốc", @"Gia", @"Minh", @"Tuấn", @"Trọng", @"Đình", @"Công",
+             @"Thành", @"Tấn", @"Đăng", @"Mạnh", @"Hải", @"Trung", @"Chí", @"Tường", @"Nhật", @"Thiên",
+             @"Khánh", @"Phúc", @"Xuân"];
 }
 
-static NSArray<NSString *> *FBQNGivenNames(void) {
-    return @[@"An", @"Anh", @"Bình", @"Bảo", @"Châu", @"Dũng", @"Duy", @"Đạt", @"Đức", @"Giang",
-             @"Hà", @"Hải", @"Hiếu", @"Hoàng", @"Hùng", @"Huy", @"Khang", @"Khánh", @"Khoa", @"Kiên",
-             @"Lan", @"Linh", @"Long", @"Minh", @"My", @"Nam", @"Ngân", @"Ngọc", @"Nhi", @"Nhiên",
-             @"Phong", @"Phúc", @"Phương", @"Quân", @"Quang", @"Quỳnh", @"Sơn", @"Tâm", @"Thảo", @"Thành",
-             @"Thiện", @"Thịnh", @"Thu", @"Trang", @"Trí", @"Trung", @"Tuấn", @"Tú", @"Vy", @"Yến"];
+static NSArray<NSString *> *FBQNFemaleMiddles(void) {
+    return @[@"Thị", @"Ngọc", @"Thanh", @"Kim", @"Mỹ", @"Diệu", @"Thùy", @"Phương", @"Quỳnh", @"Bảo",
+             @"Gia", @"Khánh", @"Hoàng"];
+}
+
+static NSArray<NSString *> *FBQNMaleGivenNames(void) {
+    return @[@"An", @"Bình", @"Bảo", @"Dũng", @"Duy", @"Đạt", @"Đức", @"Hải", @"Hiếu", @"Hoàng",
+             @"Hùng", @"Huy", @"Khang", @"Khánh", @"Khoa", @"Kiên", @"Long", @"Minh", @"Nam", @"Phong",
+             @"Phúc", @"Quân", @"Quang", @"Sơn", @"Thành", @"Thiện", @"Thịnh", @"Trí", @"Trung", @"Tuấn", @"Tú"];
+}
+
+static NSArray<NSString *> *FBQNFemaleGivenNames(void) {
+    return @[@"An", @"Anh", @"Châu", @"Giang", @"Hà", @"Lan", @"Linh", @"My", @"Ngân", @"Ngọc",
+             @"Nhi", @"Nhiên", @"Phương", @"Quỳnh", @"Tâm", @"Thảo", @"Thu", @"Trang", @"Vy", @"Yến"];
 }
 
 static NSString *FBQNRandom(NSArray<NSString *> *items) {
     if (items.count == 0) return @"";
     return items[arc4random_uniform((uint32_t)items.count)];
+}
+
+static NSString *FBQNNormalize(NSString *text) {
+    NSString *trimmed = [(text ?: @"") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return [trimmed stringByReplacingOccurrencesOfString:@"\\s+" withString:@" "
+                                                 options:NSRegularExpressionSearch
+                                                   range:NSMakeRange(0, trimmed.length)];
 }
 
 @class FBQNPanelController;
@@ -38,6 +52,7 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 @interface FBQNPanelController : UIViewController
 @property (nonatomic, strong) UITextField *familyField;
 @property (nonatomic, strong) UITextField *givenField;
+@property (nonatomic, strong) NSLayoutConstraint *cardCenterY;
 @end
 
 #pragma mark - Step 1
@@ -57,7 +72,7 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 
     UILabel *caption = [[UILabel alloc] init];
     caption.translatesAutoresizingMaskIntoConstraints = NO;
-    caption.text = @"Họ tên đã kiểm tra";
+    caption.text = @"Họ tên đã nhập";
     caption.font = [UIFont systemFontOfSize:15.0];
     caption.textColor = [UIColor secondaryLabelColor];
     [self.view addSubview:caption];
@@ -91,7 +106,7 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 }
 
 - (void)closeStep {
-    [self.navigationController dismissViewControllerAnimated:YES completion:nil];
+    [self.navigationController popViewControllerAnimated:YES];
 }
 
 @end
@@ -99,6 +114,10 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 #pragma mark - Name panel
 
 @implementation FBQNPanelController
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
 
 - (UITextField *)fieldWithPlaceholder:(NSString *)placeholder {
     UITextField *field = [[UITextField alloc] init];
@@ -131,6 +150,10 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.48];
+
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(hideKeyboard)];
+    dismissTap.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:dismissTap];
 
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -173,9 +196,11 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
     [close addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:close];
 
+    self.cardCenterY = [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor];
+
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        self.cardCenterY,
         [card.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:22.0],
         [card.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-22.0],
         [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:22.0],
@@ -198,17 +223,44 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
         [close.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
         [close.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0]
     ]];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillHide:)
+                                                 name:UIKeyboardWillHideNotification
+                                               object:nil];
+}
+
+- (void)hideKeyboard {
+    [self.view endEditing:YES];
+}
+
+- (void)keyboardWillChange:(NSNotification *)note {
+    CGRect kb = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGFloat overlap = CGRectGetHeight(self.view.bounds) - [self.view convertRect:kb fromView:nil].origin.y;
+    self.cardCenterY.constant = -MIN(MAX(overlap / 2.0, 0.0), 160.0);
+    [UIView animateWithDuration:0.25 animations:^{ [self.view layoutIfNeeded]; }];
+}
+
+- (void)keyboardWillHide:(NSNotification *)note {
+    self.cardCenterY.constant = 0.0;
+    [UIView animateWithDuration:0.25 animations:^{ [self.view layoutIfNeeded]; }];
 }
 
 - (void)randomName {
-    NSString *family = [NSString stringWithFormat:@"%@ %@", FBQNRandom(FBQNSurnames()), FBQNRandom(FBQNMiddles())];
-    self.familyField.text = family;
-    self.givenField.text = FBQNRandom(FBQNGivenNames());
+    BOOL female = arc4random_uniform(2) == 0;
+    NSString *middle = FBQNRandom(female ? FBQNFemaleMiddles() : FBQNMaleMiddles());
+    NSString *given = FBQNRandom(female ? FBQNFemaleGivenNames() : FBQNMaleGivenNames());
+    self.familyField.text = [NSString stringWithFormat:@"%@ %@", FBQNRandom(FBQNSurnames()), middle];
+    self.givenField.text = given;
 }
 
 - (void)continueToStepOne {
-    NSString *family = [self.familyField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
-    NSString *given = [self.givenField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *family = FBQNNormalize(self.familyField.text);
+    NSString *given = FBQNNormalize(self.givenField.text);
     if (family.length == 0 || given.length == 0) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Thiếu thông tin"
                                                                        message:@"Vui lòng nhập đầy đủ họ và tên trước khi tiếp tục."
@@ -266,6 +318,8 @@ static void FBQNOpenPanel(void) {
     UIWindow *window = FBQNKeyWindow();
     UIViewController *top = FBQNTopController(window.rootViewController);
     if (!top || top.isBeingPresented || top.isBeingDismissed) return;
+    if ([top isKindOfClass:UIAlertController.class]) return;
+    if ([top isKindOfClass:FBQNPanelController.class] || [top isKindOfClass:FBQNStepOneViewController.class]) return;
 
     FBQNPanelController *panel = [[FBQNPanelController alloc] init];
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:panel];
@@ -282,14 +336,32 @@ static void FBQNOpenPanel(void) {
 - (void)moveButton:(UIPanGestureRecognizer *)gesture;
 @end
 
-static void FBQNInstallFloatingButton(void) {
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return;
-    UIWindow *window = FBQNKeyWindow();
-    if (!window) return;
-
-    for (UIView *view in window.subviews) {
-        if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return;
+static UIButton *FBQNFindExistingButton(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                for (UIView *view in window.subviews) {
+                    if ([view.accessibilityIdentifier isEqualToString:FBQNButtonIdentifier]) return (UIButton *)view;
+                }
+            }
+        }
     }
+    return nil;
+}
+
+static BOOL FBQNInstallFloatingButton(void) {
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.facebook.Facebook"]) return YES;
+
+    UIButton *existing = FBQNFindExistingButton();
+    if (existing) {
+        [existing.superview bringSubviewToFront:existing];
+        return YES;
+    }
+
+    UIWindow *window = FBQNKeyWindow();
+    if (!window) return NO;
 
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.accessibilityIdentifier = FBQNButtonIdentifier;
@@ -302,6 +374,7 @@ static void FBQNInstallFloatingButton(void) {
     [button setTitle:@"FN" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
+
     FBQNActionProxy *proxy = [FBQNActionProxy shared];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:proxy action:@selector(openFromTap:)];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:proxy action:@selector(moveButton:)];
@@ -313,6 +386,14 @@ static void FBQNInstallFloatingButton(void) {
     [button addGestureRecognizer:tap];
 
     [window addSubview:button];
+    return YES;
+}
+
+static void FBQNScheduleInstall(NSInteger attempt) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (FBQNInstallFloatingButton()) return;
+        if (attempt < 10) FBQNScheduleInstall(attempt + 1);
+    });
 }
 
 @implementation FBQNActionProxy
@@ -349,13 +430,9 @@ static void FBQNInstallFloatingButton(void) {
                                                               object:nil
                                                                queue:NSOperationQueue.mainQueue
                                                           usingBlock:^(__unused NSNotification *note) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    FBQNInstallFloatingButton();
-                });
+                FBQNScheduleInstall(0);
             }];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                FBQNInstallFloatingButton();
-            });
+            FBQNScheduleInstall(0);
         });
     }
 }
