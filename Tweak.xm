@@ -465,50 +465,135 @@ static UIView *FBQNFindViewWithLabels(UIView *root, NSArray<NSString *> *labels)
     return nil;
 }
 
-// Gọi trực tiếp target/action của các tap gesture trên view (nút của Bloks không phải UIControl)
+// Liệt kê target/action của một gesture recognizer (đọc ivar riêng của UIKit)
+static void FBQNEnumerateGestureTargets(UIGestureRecognizer *gesture, void (^block)(id target, SEL action)) {
+    NSArray *targets = nil;
+    @try { targets = [gesture valueForKey:@"targets"]; } @catch (__unused NSException *e) {}
+    for (id wrapper in targets) {
+        Ivar targetIvar = class_getInstanceVariable([wrapper class], "_target");
+        Ivar actionIvar = class_getInstanceVariable([wrapper class], "_action");
+        if (!targetIvar || !actionIvar) continue;
+        id target = object_getIvar(wrapper, targetIvar);
+        SEL action = *(SEL *)((uint8_t *)(__bridge void *)wrapper + ivar_getOffset(actionIvar));
+        if (target && action) block(target, action);
+    }
+}
+
+// Loại các gesture chắc chắn không phải bấm (kéo, vuốt, zoom...)
+static BOOL FBQNGestureLooksLikeTap(UIGestureRecognizer *gesture) {
+    if (!gesture.enabled) return NO;
+    NSString *name = NSStringFromClass(gesture.class);
+    for (NSString *bad in @[@"Pan", @"Pinch", @"Rotation", @"Swipe", @"Edge", @"Scroll", @"Zoom",
+                            @"Drag", @"Drop", @"Hover", @"Interaction", @"Selection", @"Loupe"]) {
+        if ([name containsString:bad]) return NO;
+    }
+    return YES;
+}
+
 static BOOL FBQNFireTapRecognizers(UIView *view) {
-    BOOL fired = NO;
     for (UIGestureRecognizer *gesture in [view.gestureRecognizers copy]) {
-        if (![gesture isKindOfClass:UITapGestureRecognizer.class] || !gesture.enabled) continue;
-        NSArray *targets = nil;
-        @try { targets = [gesture valueForKey:@"targets"]; } @catch (__unused NSException *e) {}
-        for (id wrapper in targets) {
-            Ivar targetIvar = class_getInstanceVariable([wrapper class], "_target");
-            Ivar actionIvar = class_getInstanceVariable([wrapper class], "_action");
-            if (!targetIvar || !actionIvar) continue;
-            id target = object_getIvar(wrapper, targetIvar);
-            SEL action = *(SEL *)((uint8_t *)(__bridge void *)wrapper + ivar_getOffset(actionIvar));
-            if (!target || !action || ![target respondsToSelector:action]) continue;
+        if (!FBQNGestureLooksLikeTap(gesture)) continue;
+        __block BOOL fired = NO;
+        FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
+            if (fired || ![target respondsToSelector:action]) return;
             ((void (*)(id, SEL, id))objc_msgSend)(target, action, gesture);
             fired = YES;
+        });
+        if (fired) return YES;
+    }
+    return NO;
+}
+
+static BOOL FBQNControlHasTouchUpAction(UIControl *control) {
+    for (id item in control.allTargets) {
+        id target = (item == (id)NSNull.null) ? nil : item;
+        if ([control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside].count > 0) return YES;
+    }
+    return NO;
+}
+
+// Thử cả gesture lẫn UIControl (chữ "Tiếp" nằm trong FoATextKitView là một UIControl)
+static BOOL FBQNFireActionsInTree(UIView *view, NSInteger depth) {
+    if (FBQNFireTapRecognizers(view)) return YES;
+    if ([view isKindOfClass:UIControl.class] && ![view isKindOfClass:UITextField.class]) {
+        UIControl *control = (UIControl *)view;
+        if (control.enabled && FBQNControlHasTouchUpAction(control)) {
+            [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+            return YES;
         }
     }
-    return fired;
-}
-
-static BOOL FBQNFireTapInTree(UIView *view, NSInteger depth) {
-    if (FBQNFireTapRecognizers(view)) return YES;
     if (depth <= 0) return NO;
     for (UIView *sub in view.subviews) {
-        if (FBQNFireTapInTree(sub, depth - 1)) return YES;
+        if (FBQNFireActionsInTree(sub, depth - 1)) return YES;
     }
     return NO;
 }
 
-static BOOL FBQNTapNextButton(void) {
-    UIWindow *window = FBQNKeyWindow();
-    if (!window) return NO;
-    UIView *button = FBQNFindViewWithLabels(window, @[@"tiep", @"tiep tuc", @"next", @"continue"]);
-    if (!button) return NO;
-
+static BOOL FBQNTapNextButton(UIView *button) {
     if ([button accessibilityActivate]) return YES;
-    if (FBQNFireTapInTree(button, 3)) return YES;
-
+    if (FBQNFireActionsInTree(button, 4)) return YES;
     UIView *parent = button.superview;
-    for (NSInteger i = 0; i < 2 && parent; i++, parent = parent.superview) {
-        if (FBQNFireTapRecognizers(parent)) return YES;
+    for (NSInteger i = 0; i < 3 && parent; i++, parent = parent.superview) {
+        if (FBQNFireActionsInTree(parent, 0)) return YES;
     }
     return NO;
+}
+
+#pragma mark - Diagnostics
+
+static void FBQNDescribeView(UIView *view, NSInteger indent, NSInteger depth, NSMutableString *out) {
+    NSString *pad = [@"" stringByPaddingToLength:(NSUInteger)(indent * 2) withString:@" " startingAtIndex:0];
+    CGRect f = view.frame;
+    [out appendFormat:@"%@%@ [%.0f,%.0f %.0fx%.0f] ui=%d axEl=%d label=%@\n",
+        pad, NSStringFromClass(view.class), f.origin.x, f.origin.y, f.size.width, f.size.height,
+        view.userInteractionEnabled, view.isAccessibilityElement, view.accessibilityLabel ?: @""];
+
+    if ([view isKindOfClass:UIControl.class]) {
+        UIControl *control = (UIControl *)view;
+        [out appendFormat:@"%@  control enabled=%d touchUpTargets:", pad, control.enabled];
+        for (id item in control.allTargets) {
+            id target = (item == (id)NSNull.null) ? nil : item;
+            for (NSString *name in [control actionsForTarget:target forControlEvent:UIControlEventTouchUpInside]) {
+                [out appendFormat:@" %@.%@", NSStringFromClass([item class]), name];
+            }
+        }
+        [out appendString:@"\n"];
+    }
+    for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
+        [out appendFormat:@"%@  gesture %@ enabled=%d state=%ld:", pad, NSStringFromClass(gesture.class),
+            gesture.enabled, (long)gesture.state];
+        FBQNEnumerateGestureTargets(gesture, ^(id target, SEL action) {
+            [out appendFormat:@" %@.%@", NSStringFromClass([target class]), NSStringFromSelector(action)];
+        });
+        [out appendString:@"\n"];
+    }
+    if (depth <= 0) return;
+    for (UIView *sub in view.subviews) FBQNDescribeView(sub, indent + 1, depth - 1, out);
+}
+
+static void FBQNListLabels(UIView *view, NSMutableString *out) {
+    if (!view || view.hidden || out.length > 6000) return;
+    if (view.accessibilityLabel.length > 0 && ![view isKindOfClass:UITextField.class]) {
+        [out appendFormat:@"  %@ label=%@\n", NSStringFromClass(view.class), view.accessibilityLabel];
+    }
+    for (UIView *sub in view.subviews) FBQNListLabels(sub, out);
+}
+
+static NSString *FBQNDiagnostics(UIView *button) {
+    NSMutableString *out = [NSMutableString stringWithString:@"FBQN diag\n"];
+    if (!button) {
+        [out appendString:@"Khong tim thay view nhan Tiep/Next. Cac view co nhan:\n"];
+        FBQNListLabels(FBQNKeyWindow(), out);
+        return out;
+    }
+    [out appendString:@"== nut Tiep + con ==\n"];
+    FBQNDescribeView(button, 0, 4, out);
+    [out appendString:@"== cac view cha ==\n"];
+    UIView *parent = button.superview;
+    for (NSInteger i = 0; i < 4 && parent; i++, parent = parent.superview) {
+        FBQNDescribeView(parent, i + 1, 0, out);
+    }
+    return out;
 }
 
 static void FBQNAutoContinue(void) {
@@ -516,11 +601,14 @@ static void FBQNAutoContinue(void) {
         // Hạ bàn phím để Facebook chốt giá trị các ô vừa nhập
         [FBQNKeyWindow() endEditing:YES];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (FBQNTapNextButton()) return;
+            UIView *button = FBQNFindViewWithLabels(FBQNKeyWindow(), @[@"tiep", @"tiep tuc", @"next", @"continue"]);
+            if (button && FBQNTapNextButton(button)) return;
+
+            UIPasteboard.generalPasteboard.string = FBQNDiagnostics(button);
             UIViewController *top = FBQNTopController(FBQNKeyWindow().rootViewController);
             if (!top) return;
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đã điền xong"
-                                                                           message:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé."
+                                                                           message:@"Không tự bấm được nút Tiếp, bạn bấm tay giúp nhé. Thông tin chẩn đoán đã được sao chép vào clipboard, bạn dán gửi mình để mình chỉnh lại."
                                                                     preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"ĐÃ HIỂU" style:UIAlertActionStyleDefault handler:nil]];
             [top presentViewController:alert animated:YES completion:nil];
