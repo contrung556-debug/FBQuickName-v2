@@ -233,7 +233,6 @@ static NSString *FBQNRandom(NSArray<NSString *> *items) {
 #pragma mark - Floating entry point
 
 static NSString * const FBQNButtonIdentifier = @"com.contrung556.fbquickname.floating";
-static __weak UIWindow *FBQNAttachedWindow = nil;
 
 static UIViewController *FBQNTopController(UIViewController *controller) {
     if (!controller) return nil;
@@ -279,6 +278,7 @@ static void FBQNOpenPanel(void) {
 @interface FBQNActionProxy : NSObject
 + (instancetype)shared;
 - (void)open;
+- (void)openFromTap:(UITapGestureRecognizer *)gesture;
 - (void)moveButton:(UIPanGestureRecognizer *)gesture;
 @end
 
@@ -302,14 +302,17 @@ static void FBQNInstallFloatingButton(void) {
     [button setTitle:@"FN" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont boldSystemFontOfSize:16.0];
-    [button addTarget:[FBQNActionProxy shared] action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
-
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[FBQNActionProxy shared] action:@selector(moveButton:)];
-    pan.cancelsTouchesInView = NO;
+    FBQNActionProxy *proxy = [FBQNActionProxy shared];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:proxy action:@selector(openFromTap:)];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:proxy action:@selector(moveButton:)];
+    pan.minimumNumberOfTouches = 1;
+    pan.maximumNumberOfTouches = 1;
+    pan.cancelsTouchesInView = YES;
+    [tap requireGestureRecognizerToFail:pan];
     [button addGestureRecognizer:pan];
+    [button addGestureRecognizer:tap];
 
     [window addSubview:button];
-    FBQNAttachedWindow = window;
 }
 
 @implementation FBQNActionProxy
@@ -320,6 +323,9 @@ static void FBQNInstallFloatingButton(void) {
     return proxy;
 }
 - (void)open { FBQNOpenPanel(); }
+- (void)openFromTap:(UITapGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateRecognized) FBQNOpenPanel();
+}
 - (void)moveButton:(UIPanGestureRecognizer *)gesture {
     UIView *view = gesture.view;
     UIView *superview = view.superview;
