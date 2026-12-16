@@ -1,55 +1,287 @@
-// FBQuickTweak v3.11
+// FBQuickTweak v3.12
 // Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Security/Security.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include <substrate.h>
 
-#if __has_include("Profiles.h")
-#import "Profiles.h"
-#else
-static inline NSString *FBQCurrentProfile(void) {
-    NSString *p = [[NSUserDefaults standardUserDefaults] stringForKey:@"fbq.profile"];
-    return p.length ? p : @"default";
+#pragma mark - Profile (tách dữ liệu thật: thư mục app, UserDefaults, Keychain, WebKit)
+// Profile "default" = dữ liệu gốc của app (không hook gì).
+
+static NSString *gFBQRealHome;      // thư mục app thật
+static NSString *gFBQProfile;       // profile đang dùng
+static NSString *gFBQProfileHome;   // thư mục riêng của profile (nil nếu default)
+static NSString *gFBQRH, *gFBQPH;   // bản chuẩn hoá (bỏ /private) để so sánh
+static NSString *gFBQKCPrefix;      // tiền tố Keychain
+static NSUserDefaults *gFBQDefaults;
+
+static NSString *FBQNorm(NSString *p) {
+    return [p hasPrefix:@"/private/var/"] ? [p substringFromIndex:8] : p;
 }
-static inline NSArray<NSString *> *FBQProfileList(void) {
-    NSArray *list = [[NSUserDefaults standardUserDefaults] arrayForKey:@"fbq.profileList"];
-    return list.count ? list : @[FBQCurrentProfile()];
+static NSString *FBQStatePath(void) {
+    NSString *home = gFBQRealHome ?: NSHomeDirectory();
+    return [home stringByAppendingPathComponent:@"Library/fbq_profiles.plist"];
 }
-static inline NSString *FBQSanitizeProfileName(NSString *name) {
+static NSMutableDictionary *FBQLoadState(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:FBQStatePath()];
+    return d ?: [NSMutableDictionary dictionary];
+}
+static void FBQSaveState(NSDictionary *d) { [d writeToFile:FBQStatePath() atomically:YES]; }
+
+static NSString *FBQCurrentProfile(void) {
+    return gFBQProfile.length ? gFBQProfile : @"default";
+}
+static NSArray<NSString *> *FBQProfileList(void) {
+    NSMutableArray *l = [NSMutableArray arrayWithArray:FBQLoadState()[@"list"] ?: @[]];
+    if (![l containsObject:@"default"]) [l insertObject:@"default" atIndex:0];
+    NSString *cur = FBQCurrentProfile();
+    if (![l containsObject:cur]) [l addObject:cur];
+    return l;
+}
+static NSString *FBQSanitizeProfileName(NSString *name) {
     if (!name.length) return nil;
-    NSString *trimmed = [[name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789_-"];
-    if ([trimmed rangeOfCharacterFromSet:[allowed invertedSet]].location != NSNotFound) return nil;
-    return trimmed.length ? trimmed : nil;
+    NSString *t = [[name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSCharacterSet *ok = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789_-"];
+    if ([t rangeOfCharacterFromSet:[ok invertedSet]].location != NSNotFound) return nil;
+    return t.length ? t : nil;
 }
-static inline BOOL FBQCreateProfile(NSString *name) {
+static BOOL FBQCreateProfile(NSString *name) {
     NSString *s = FBQSanitizeProfileName(name);
     if (!s) return NO;
-    NSMutableArray *list = [NSMutableArray arrayWithArray:FBQProfileList()];
-    if (![list containsObject:s]) {
-        [list addObject:s];
-        [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"fbq.profileList"];
-    }
+    NSMutableDictionary *st = FBQLoadState();
+    NSMutableArray *l = [NSMutableArray arrayWithArray:FBQProfileList()];
+    if (![l containsObject:s]) [l addObject:s];
+    st[@"list"] = l;
+    FBQSaveState(st);
     return YES;
 }
-static inline BOOL FBQSwitchProfile(NSString *name, NSString **error) {
+static BOOL FBQSwitchProfile(NSString *name, NSString **error) {
     NSString *s = FBQSanitizeProfileName(name);
-    if (!s) {
-        if (error) *error = @"Tên profile không hợp lệ";
-        return NO;
-    }
+    if (!s) { if (error) *error = @"Tên profile không hợp lệ"; return NO; }
     FBQCreateProfile(s);
-    [[NSUserDefaults standardUserDefaults] setObject:s forKey:@"fbq.profile"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    NSMutableDictionary *st = FBQLoadState();
+    st[@"current"] = s;
+    FBQSaveState(st);
     return YES;
 }
-static inline BOOL FBQDeleteProfile(NSString *name) {
-    if ([name isEqualToString:FBQCurrentProfile()]) return NO;
-    NSMutableArray *list = [NSMutableArray arrayWithArray:FBQProfileList()];
-    [list removeObject:name];
-    [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"fbq.profileList"];
+static BOOL FBQDeleteProfile(NSString *name) {
+    if (!name.length || [name isEqualToString:FBQCurrentProfile()] || [name isEqualToString:@"default"]) return NO;
+    if (!FBQSanitizeProfileName(name)) return NO;
+    NSMutableDictionary *st = FBQLoadState();
+    NSMutableArray *l = [NSMutableArray arrayWithArray:FBQProfileList()];
+    [l removeObject:name];
+    st[@"list"] = l;
+    NSMutableDictionary *u = [NSMutableDictionary dictionaryWithDictionary:st[@"uuids"] ?: @{}];
+    [u removeObjectForKey:name];
+    st[@"uuids"] = u;
+    FBQSaveState(st);
+    NSString *dir = [[gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"] stringByAppendingPathComponent:name];
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
     return YES;
 }
-#endif
+
+#pragma mark Chuyển hướng đường dẫn
+
+static NSString *FBQRedirect(NSString *p) {
+    if (!p.length || !gFBQPH) return p;
+    if ([p hasPrefix:@"~/"]) return [gFBQProfileHome stringByAppendingPathComponent:[p substringFromIndex:2]];
+    NSString *q = FBQNorm(p);
+    if ([q isEqualToString:gFBQRH]) return gFBQProfileHome;
+    if ([q hasPrefix:gFBQPH]) return p;
+    NSString *pre = [gFBQRH stringByAppendingString:@"/"];
+    if ([q hasPrefix:pre]) {
+        NSString *rest = [q substringFromIndex:pre.length];
+        if ([rest hasPrefix:@"Library/FBQProfiles"] || [rest isEqualToString:@"Library/fbq_profiles.plist"]) return p;
+        return [gFBQProfileHome stringByAppendingPathComponent:rest];
+    }
+    return p;
+}
+static NSURL *FBQRedirectURL(NSURL *u) {
+    if (!u.isFileURL) return u;
+    NSString *np = FBQRedirect(u.path);
+    if ([np isEqualToString:u.path]) return u;
+    return [NSURL fileURLWithPath:np isDirectory:YES];
+}
+static void FBQMkdir(NSString *p) {
+    [[NSFileManager defaultManager] createDirectoryAtPath:p withIntermediateDirectories:YES attributes:nil error:nil];
+}
+
+static NSString *(*orig_NSHomeDirectory)(void);
+static NSString *new_NSHomeDirectory(void) { return gFBQProfileHome ?: orig_NSHomeDirectory(); }
+
+static NSString *(*orig_NSTemporaryDirectory)(void);
+static NSString *new_NSTemporaryDirectory(void) { return [gFBQProfileHome stringByAppendingString:@"/tmp/"]; }
+
+static NSArray<NSString *> *(*orig_NSSearchPath)(NSSearchPathDirectory, NSSearchPathDomainMask, BOOL);
+static NSArray<NSString *> *new_NSSearchPath(NSSearchPathDirectory d, NSSearchPathDomainMask m, BOOL e) {
+    NSArray *r = orig_NSSearchPath(d, m, e);
+    NSMutableArray *o = [NSMutableArray arrayWithCapacity:r.count];
+    for (NSString *p in r) [o addObject:FBQRedirect(p)];
+    return o;
+}
+
+#pragma mark Keychain
+
+static NSDictionary *FBQTagKeychain(NSDictionary *q, BOOL *ok) {
+    *ok = NO;
+    if (![q isKindOfClass:NSDictionary.class]) return q;
+    id cls = q[(__bridge id)kSecClass];
+    BOOL gp = [cls isEqual:(__bridge id)kSecClassGenericPassword];
+    BOOL ip = [cls isEqual:(__bridge id)kSecClassInternetPassword];
+    if (!gp && !ip) return q;
+    NSArray *keys = @[(__bridge id)kSecAttrService, (__bridge id)kSecAttrServer, (__bridge id)kSecAttrAccount];
+    for (id k in keys) {
+        id v = q[k];
+        if (![v isKindOfClass:NSString.class]) continue;
+        NSMutableDictionary *m = [q mutableCopy];
+        if (![(NSString *)v hasPrefix:gFBQKCPrefix]) m[k] = [gFBQKCPrefix stringByAppendingString:v];
+        *ok = YES;
+        return m;
+    }
+    return q;
+}
+static BOOL FBQIsPasswordClass(NSDictionary *q) {
+    id cls = [q isKindOfClass:NSDictionary.class] ? q[(__bridge id)kSecClass] : nil;
+    return [cls isEqual:(__bridge id)kSecClassGenericPassword] || [cls isEqual:(__bridge id)kSecClassInternetPassword];
+}
+
+static OSStatus (*orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+static OSStatus new_SecItemAdd(CFDictionaryRef a, CFTypeRef *r) {
+    BOOL ok; NSDictionary *t = FBQTagKeychain((__bridge NSDictionary *)a, &ok);
+    return orig_SecItemAdd((__bridge CFDictionaryRef)t, r);
+}
+static OSStatus (*orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+static OSStatus new_SecItemCopyMatching(CFDictionaryRef q, CFTypeRef *r) {
+    BOOL ok; NSDictionary *t = FBQTagKeychain((__bridge NSDictionary *)q, &ok);
+    return orig_SecItemCopyMatching((__bridge CFDictionaryRef)t, r);
+}
+static OSStatus (*orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+static OSStatus new_SecItemUpdate(CFDictionaryRef q, CFDictionaryRef u) {
+    BOOL ok;
+    NSDictionary *tq = FBQTagKeychain((__bridge NSDictionary *)q, &ok);
+    NSMutableDictionary *tu = [(__bridge NSDictionary *)u mutableCopy];
+    id sv = tu[(__bridge id)kSecAttrService];
+    if ([sv isKindOfClass:NSString.class] && ![sv hasPrefix:gFBQKCPrefix]) tu[(__bridge id)kSecAttrService] = [gFBQKCPrefix stringByAppendingString:sv];
+    id sr = tu[(__bridge id)kSecAttrServer];
+    if ([sr isKindOfClass:NSString.class] && ![sr hasPrefix:gFBQKCPrefix]) tu[(__bridge id)kSecAttrServer] = [gFBQKCPrefix stringByAppendingString:sr];
+    return orig_SecItemUpdate((__bridge CFDictionaryRef)tq, (__bridge CFDictionaryRef)tu);
+}
+static OSStatus (*orig_SecItemDelete)(CFDictionaryRef);
+static OSStatus new_SecItemDelete(CFDictionaryRef q) {
+    BOOL ok; NSDictionary *t = FBQTagKeychain((__bridge NSDictionary *)q, &ok);
+    // Xoá không có thuộc tính để gắn tiền tố sẽ xoá luôn dữ liệu của profile khác -> bỏ qua
+    if (!ok && FBQIsPasswordClass((__bridge NSDictionary *)q)) return errSecSuccess;
+    return orig_SecItemDelete((__bridge CFDictionaryRef)t);
+}
+
+#pragma mark Hook Objective-C
+
+static void FBQHookInstance(Class c, SEL sel, id (^make)(IMP orig)) {
+    Method m = class_getInstanceMethod(c, sel); if (!m) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(make(orig)));
+}
+static void FBQHookClass(Class c, SEL sel, id (^make)(IMP orig)) {
+    Method m = class_getClassMethod(c, sel); if (!m) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(make(orig)));
+}
+
+static void FBQInstallObjCHooks(void) {
+    NSString *profile = gFBQProfile;
+
+    // UserDefaults riêng cho từng profile
+    NSString *suite = [NSString stringWithFormat:@"%@.fbq.%@", NSBundle.mainBundle.bundleIdentifier ?: @"app", profile];
+    gFBQDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+    FBQHookClass(NSUserDefaults.class, @selector(standardUserDefaults), ^id(IMP orig) {
+        return ^id(id cls) { return gFBQDefaults; };
+    });
+
+    // NSFileManager
+    FBQHookInstance(NSFileManager.class, @selector(URLsForDirectory:inDomains:), ^id(IMP orig) {
+        return ^NSArray *(NSFileManager *fm, NSSearchPathDirectory d, NSSearchPathDomainMask m) {
+            NSArray *r = ((NSArray *(*)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask))orig)(fm, @selector(URLsForDirectory:inDomains:), d, m);
+            NSMutableArray *o = [NSMutableArray array];
+            for (NSURL *u in r) [o addObject:FBQRedirectURL(u)];
+            return o;
+        };
+    });
+    FBQHookInstance(NSFileManager.class, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:), ^id(IMP orig) {
+        return ^NSURL *(NSFileManager *fm, NSSearchPathDirectory d, NSSearchPathDomainMask m, NSURL *ap, BOOL c, NSError **e) {
+            NSURL *u = ((NSURL *(*)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL *, BOOL, NSError **))orig)
+                (fm, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:), d, m, ap, c, e);
+            NSURL *n = FBQRedirectURL(u);
+            if (n && c) FBQMkdir(n.path);
+            return n;
+        };
+    });
+    FBQHookInstance(NSFileManager.class, @selector(containerURLForSecurityApplicationGroupIdentifier:), ^id(IMP orig) {
+        return ^NSURL *(NSFileManager *fm, NSString *gid) {
+            NSURL *u = ((NSURL *(*)(id, SEL, NSString *))orig)(fm, @selector(containerURLForSecurityApplicationGroupIdentifier:), gid);
+            if (!u || !gid.length) return u;
+            NSString *p = [[gFBQProfileHome stringByAppendingPathComponent:@"AppGroup"] stringByAppendingPathComponent:gid];
+            FBQMkdir(p);
+            return [NSURL fileURLWithPath:p isDirectory:YES];
+        };
+    });
+    FBQHookInstance(NSFileManager.class, @selector(temporaryDirectory), ^id(IMP orig) {
+        return ^NSURL *(NSFileManager *fm) {
+            return [NSURL fileURLWithPath:[gFBQProfileHome stringByAppendingString:@"/tmp/"] isDirectory:YES];
+        };
+    });
+
+    // WebKit: kho dữ liệu web riêng (iOS 17+)
+    [[NSBundle bundleWithPath:@"/System/Library/Frameworks/WebKit.framework"] load];
+    Class wk = NSClassFromString(@"WKWebsiteDataStore");
+    SEL byId = NSSelectorFromString(@"dataStoreForIdentifier:");
+    if (wk && [wk respondsToSelector:byId]) {
+        NSMutableDictionary *st = FBQLoadState();
+        NSMutableDictionary *u = [NSMutableDictionary dictionaryWithDictionary:st[@"uuids"] ?: @{}];
+        if (!u[profile]) { u[profile] = [NSUUID UUID].UUIDString; st[@"uuids"] = u; FBQSaveState(st); }
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:u[profile]];
+        __block id store = nil;
+        FBQHookClass(wk, NSSelectorFromString(@"defaultDataStore"), ^id(IMP orig) {
+            return ^id(id cls) {
+                static dispatch_once_t once;
+                dispatch_once(&once, ^{
+                    store = ((id (*)(id, SEL, NSUUID *))objc_msgSend)(cls, byId, uuid);
+                });
+                return store ?: ((id (*)(id, SEL))orig)(cls, NSSelectorFromString(@"defaultDataStore"));
+            };
+        });
+    }
+}
+
+// Chạy rất sớm (trước khi app đọc dữ liệu)
+__attribute__((constructor(101))) static void FBQProfilesBoot(void) {
+    @autoreleasepool {
+        gFBQRealHome = NSHomeDirectory();   // gọi trước khi hook
+        NSString *cur = FBQSanitizeProfileName(FBQLoadState()[@"current"]);
+        gFBQProfile = cur.length ? cur : @"default";
+        if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không can thiệp
+
+        NSString *root = [gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"];
+        gFBQProfileHome = [root stringByAppendingPathComponent:gFBQProfile];
+        for (NSString *sub in @[@"Documents", @"Library/Caches", @"Library/Application Support",
+                                @"Library/Preferences", @"tmp"])
+            FBQMkdir([gFBQProfileHome stringByAppendingPathComponent:sub]);
+
+        gFBQRH = FBQNorm(gFBQRealHome);
+        gFBQPH = FBQNorm(gFBQProfileHome);
+        gFBQKCPrefix = [NSString stringWithFormat:@"fbq.%@.", gFBQProfile];
+
+        MSHookFunction((void *)NSHomeDirectory, (void *)new_NSHomeDirectory, (void **)&orig_NSHomeDirectory);
+        MSHookFunction((void *)NSTemporaryDirectory, (void *)new_NSTemporaryDirectory, (void **)&orig_NSTemporaryDirectory);
+        MSHookFunction((void *)NSSearchPathForDirectoriesInDomains, (void *)new_NSSearchPath, (void **)&orig_NSSearchPath);
+        MSHookFunction((void *)SecItemAdd, (void *)new_SecItemAdd, (void **)&orig_SecItemAdd);
+        MSHookFunction((void *)SecItemCopyMatching, (void *)new_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
+        MSHookFunction((void *)SecItemUpdate, (void *)new_SecItemUpdate, (void **)&orig_SecItemUpdate);
+        MSHookFunction((void *)SecItemDelete, (void *)new_SecItemDelete, (void **)&orig_SecItemDelete);
+        FBQInstallObjCHooks();
+    }
+}
 
 static double Rand01(void) { return arc4random_uniform(10000) / 10000.0; }
 
@@ -655,7 +887,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
     a.popoverPresentationController.sourceView = self.button;
     for (NSString *p in FBQProfileList()) {
-        if ([p isEqualToString:cur]) continue;
+        if ([p isEqualToString:cur] || [p isEqualToString:@"default"]) continue;
         [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Xoá: %@", p] style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *x) {
             UIAlertController *c = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Xoá \"%@\"?", p]
