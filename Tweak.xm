@@ -582,6 +582,34 @@ static void FBQInstallURLSniffer(void) {
             }));
         }
 
+        // Ghi lại nội dung app đưa vào clipboard (vd: bấm "Sao chép liên kết" trong nhóm)
+        SEL selSetStr = @selector(setString:);
+        Method mSetStr = class_getInstanceMethod(UIPasteboard.class, selSetStr);
+        if (mSetStr) {
+            IMP origSetStr = method_getImplementation(mSetStr);
+            method_setImplementation(mSetStr, imp_implementationWithBlock(^void(UIPasteboard *pb, NSString *str) {
+                if (str.length && str.length < 500 && !sFBQInLog) {
+                    sFBQInLog = YES;
+                    FBQAppendURLLogLine([NSString stringWithFormat:@"[FBQ-COPY] %@\n", str]);
+                    sFBQInLog = NO;
+                }
+                ((void (*)(id, SEL, id))origSetStr)(pb, selSetStr, str);
+            }));
+        }
+        SEL selSetURL = @selector(setURL:);
+        Method mSetURL = class_getInstanceMethod(UIPasteboard.class, selSetURL);
+        if (mSetURL) {
+            IMP origSetURL = method_getImplementation(mSetURL);
+            method_setImplementation(mSetURL, imp_implementationWithBlock(^void(UIPasteboard *pb, NSURL *u) {
+                if (u && !sFBQInLog) {
+                    sFBQInLog = YES;
+                    FBQAppendURLLogLine([NSString stringWithFormat:@"[FBQ-COPY] %@\n", u.absoluteString ?: @""]);
+                    sFBQInLog = NO;
+                }
+                ((void (*)(id, SEL, id))origSetURL)(pb, selSetURL, u);
+            }));
+        }
+
         SEL selInitStr = @selector(initWithString:);
         Method mInit = class_getInstanceMethod(NSURL.class, selInitStr);
         if (mInit) {
@@ -674,6 +702,134 @@ static void FBQInspectObjectForGroupID(id obj, NSMutableString *out, NSMutableAr
     } @catch (__unused NSException *e) {}
 }
 
+// Danh sách nhóm đã quét được (tên -> các ID), cộng dồn khi cuộn
+static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gFBQGroupIDs;
+
+// ID dạng GraphQL thường là base64 của "group:123456789"
+static NSString *FBQDecodeBase64ID(NSString *s) {
+    if (s.length < 8 || s.length > 120) return nil;
+    NSString *t = [[s stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
+                   stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
+    while (t.length % 4) t = [t stringByAppendingString:@"="];
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:t options:0];
+    if (!d.length) return nil;
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+
+// Duyệt sâu đối tượng (ivar, dictionary, array), gom mọi dãy số dài như ID.
+// best = ID nằm ở đường dẫn có chữ "group" (đáng tin hơn)
+static void FBQHarvest(id obj, NSString *path, NSMutableArray<NSString *> *ids, NSMutableArray<NSString *> *best,
+                       NSMutableString *log, NSHashTable *seen, int depth) {
+    if (!obj || depth > 5) return;
+    @try {
+        BOOL strong = [[path lowercaseString] containsString:@"group"];
+        if ([obj isKindOfClass:NSString.class]) {
+            NSString *s = (NSString *)obj;
+            if (!s.length || s.length > 200) return;
+            NSString *gid = FBQExtractNumericGroupID(s);
+            if (!gid.length) {
+                NSString *dec = FBQDecodeBase64ID(s);
+                if (dec.length) gid = FBQExtractNumericGroupID(dec);
+            }
+            if (gid.length && ![ids containsObject:gid]) {
+                [ids addObject:gid];
+                if (strong && ![best containsObject:gid]) [best addObject:gid];
+                [log appendFormat:@"    %@ = \"%@\" -> %@\n", path, s, gid];
+            }
+            return;
+        }
+        if ([obj isKindOfClass:NSNumber.class]) {
+            NSString *s = [(NSNumber *)obj stringValue];
+            if (s.length >= 9 && s.length <= 20 && ![ids containsObject:s]) {
+                [ids addObject:s];
+                if (strong && ![best containsObject:s]) [best addObject:s];
+                [log appendFormat:@"    %@ = %@\n", path, s];
+            }
+            return;
+        }
+        if ([obj isKindOfClass:NSURL.class]) {
+            FBQHarvest([(NSURL *)obj absoluteString], path, ids, best, log, seen, depth + 1);
+            return;
+        }
+        if ([seen containsObject:obj]) return;
+        [seen addObject:obj];
+        if ([obj isKindOfClass:NSDictionary.class]) {
+            NSUInteger n = 0;
+            for (id k in (NSDictionary *)obj) {
+                if (n++ > 40) break;
+                FBQHarvest(((NSDictionary *)obj)[k], [NSString stringWithFormat:@"%@[%@]", path, k],
+                           ids, best, log, seen, depth + 1);
+            }
+            return;
+        }
+        if ([obj isKindOfClass:NSArray.class]) {
+            NSUInteger i = 0;
+            for (id e in (NSArray *)obj) {
+                if (i++ > 40) break;
+                FBQHarvest(e, [NSString stringWithFormat:@"%@[%lu]", path, (unsigned long)i], ids, best, log, seen, depth + 1);
+            }
+            return;
+        }
+        NSString *cn = NSStringFromClass([obj class]);
+        if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"CA"] || [cn hasPrefix:@"NS"] ||
+            [cn hasPrefix:@"__NS"] || [cn hasPrefix:@"_NS"]) return;
+
+        int visited = 0;
+        for (Class c = [obj class]; c && c != NSObject.class && visited < 80; c = class_getSuperclass(c)) {
+            unsigned int cnt = 0;
+            Ivar *iv = class_copyIvarList(c, &cnt);
+            for (unsigned int i = 0; i < cnt && visited < 80; i++, visited++) {
+                const char *enc = ivar_getTypeEncoding(iv[i]);
+                if (!enc || enc[0] != '@' || enc[1] == '?') continue;   // chỉ đối tượng, bỏ block/kiểu nguyên thuỷ
+                id val = object_getIvar(obj, iv[i]);
+                if (!val) continue;
+                const char *nm = ivar_getName(iv[i]);
+                FBQHarvest(val, [NSString stringWithFormat:@"%@.%s", path, nm ?: "?"], ids, best, log, seen, depth + 1);
+            }
+            if (iv) free(iv);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+// Lấy model thật của dòng nhóm từ dataSource của CKCollectionView rồi dò ID trong đó
+static void FBQHarvestRowModel(UIView *row, NSMutableString *log, NSMutableArray<NSString *> *ids,
+                               NSMutableArray<NSString *> *best) {
+    @try {
+        UICollectionViewCell *cell = nil; UICollectionView *cv = nil;
+        for (UIView *cur = row; cur; cur = cur.superview) {
+            if (!cell && [cur isKindOfClass:UICollectionViewCell.class]) cell = (UICollectionViewCell *)cur;
+            if ([cur isKindOfClass:UICollectionView.class]) { cv = (UICollectionView *)cur; break; }
+        }
+        if (!cell || !cv) { [log appendString:@"  (không thấy cell/collectionView)\n"]; return; }
+        NSIndexPath *ip = [cv indexPathForCell:cell];
+        id ds = cv.dataSource, dg = cv.delegate;
+        [log appendFormat:@"  collectionView=%@ dataSource=%@ delegate=%@ indexPath=%@\n",
+         NSStringFromClass(cv.class), ds ? NSStringFromClass([ds class]) : @"nil",
+         dg ? NSStringFromClass([dg class]) : @"nil", ip];
+        if (!ip) return;
+
+        SEL sel = NSSelectorFromString(@"modelForItemAtIndexPath:");
+        id model = nil;
+        if (ds && [ds respondsToSelector:sel]) model = ((id (*)(id, SEL, id))objc_msgSend)(ds, sel, ip);
+        if (!model && dg && [dg respondsToSelector:sel]) model = ((id (*)(id, SEL, id))objc_msgSend)(dg, sel, ip);
+        if (!model) { [log appendString:@"  (không lấy được model qua modelForItemAtIndexPath:)\n"]; return; }
+        [log appendFormat:@"  model=<%@>\n", NSStringFromClass([model class])];
+
+        NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        for (NSString *n in @[@"groupID", @"groupId", @"legacyGroupID", @"groupIdentifier",
+                              @"identifier", @"uid", @"id", @"ID", @"nodeID", @"objectID"]) {
+            SEL s = NSSelectorFromString(n);
+            Method m = class_getInstanceMethod([model class], s);
+            if (!m) continue;
+            char rt[16]; method_getReturnType(m, rt, sizeof(rt));
+            if (rt[0] != '@') continue;
+            id v = ((id (*)(id, SEL))objc_msgSend)(model, s);
+            FBQHarvest(v, [@"-" stringByAppendingString:n], ids, best, log, seen, 2);
+        }
+        FBQHarvest(model, @"model", ids, best, log, seen, 0);
+    } @catch (__unused NSException *e) {}
+}
+
 static NSString *FBQDumpGroupCellsRuntime(UIWindow *win) {
     if (!win) return @"";
     NSMutableArray<UIView *> *all = [NSMutableArray array];
@@ -687,6 +843,8 @@ static NSString *FBQDumpGroupCellsRuntime(UIWindow *win) {
         NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
         NSMutableString *detail = [NSMutableString string];
 
+        NSMutableArray<NSString *> *bestIDs = [NSMutableArray array];
+        FBQHarvestRowModel(v, detail, found, bestIDs);
         FBQInspectObjectForGroupID(v, detail, found, seen, 0);
         UIView *cur = v.superview;
         int up = 0;
@@ -700,7 +858,8 @@ static NSString *FBQDumpGroupCellsRuntime(UIWindow *win) {
             up++;
         }
 
-        NSString *idsJoined = found.count ? [found componentsJoinedByString:@", "] : @"(không thấy ID số)";
+        NSArray<NSString *> *shown = bestIDs.count ? bestIDs : found;
+        NSString *idsJoined = shown.count ? [shown componentsJoinedByString:@", "] : @"(không thấy ID số)";
         [info appendFormat:@"[Row #%ld] name=\"%@\" -> candidates=[%@]\n%@",
          (long)idx++, gname, idsJoined, detail];
     }
@@ -1169,6 +1328,12 @@ static BOOL FBQActivateView(UIView *v) {
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Cài đặt số (thời gian, xác suất, giới hạn)…"
                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showNumbers]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Lấy ID nhóm đang hiển thị…" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self scanGroupIDs];
+        });
+    }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Dump cây view (gửi cho dev)" style:UIAlertActionStyleDefault
                                         handler:^(UIAlertAction *x) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1180,6 +1345,47 @@ static BOOL FBQActivateView(UIView *v) {
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Đặt lại bộ đếm Like" style:UIAlertActionStyleDestructive
                                         handler:^(UIAlertAction *x) { ResetLikes(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+// Quét các dòng nhóm đang hiển thị, cộng dồn kết quả (cuộn rồi quét lại để lấy thêm)
+- (void)scanGroupIDs {
+    UIWindow *w = HostWindow(); if (!w) return;
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(w, all);
+    if (!gFBQGroupIDs) gFBQGroupIDs = [NSMutableDictionary dictionary];
+
+    NSInteger rows = 0;
+    for (UIView *v in all) {
+        if (![v.accessibilityIdentifier isEqualToString:@"your-groups-row-component"]) continue;
+        rows++;
+        NSString *name = [[FBQGroupNameInRow(v) componentsSeparatedByString:@", Cập nhật"] firstObject];
+        if (!name.length) continue;
+        NSMutableArray<NSString *> *ids = [NSMutableArray array], *best = [NSMutableArray array];
+        NSMutableString *log = [NSMutableString string];
+        FBQHarvestRowModel(v, log, ids, best);
+        NSArray<NSString *> *use = best.count ? best : ids;
+        if (use.count) gFBQGroupIDs[name] = use;
+        else if (!gFBQGroupIDs[name]) gFBQGroupIDs[name] = @[];
+    }
+    if (!rows) { [self toast:@"Không thấy dòng nhóm. Vào Nhóm → Nhóm của bạn"]; return; }
+
+    NSMutableString *res = [NSMutableString string];
+    NSInteger found = 0;
+    for (NSString *k in [gFBQGroupIDs.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSArray<NSString *> *ids = gFBQGroupIDs[k];
+        if (ids.count) found++;
+        [res appendFormat:@"%@: %@\n", k, ids.count ? [ids componentsJoinedByString:@", "] : @"(không thấy)"];
+    }
+    UIPasteboard.generalPasteboard.string = res;
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:@"ID nhóm (%ld/%lu có ID)", (long)found, (unsigned long)gFBQGroupIDs.count]
+                         message:[res stringByAppendingString:@"\nĐã sao chép vào clipboard."]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Xoá danh sách" style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *x) { gFBQGroupIDs = nil; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
     [TopVC() presentViewController:a animated:YES completion:nil];
 }
