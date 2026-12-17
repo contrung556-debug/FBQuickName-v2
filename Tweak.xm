@@ -543,15 +543,20 @@ static void FBQAppendURLLogLine(NSString *line) {
     }
 }
 
-static void FBQLogCapturedURL(NSString *source, NSURL *url) {
-    if (!url) return;
-    NSString *abs = url.absoluteString ?: @"";
-    if (!abs.length) return;
-    NSString *sch = [[url.scheme ?: @""] lowercaseString];
-    if ([sch isEqualToString:@"http"] || [sch isEqualToString:@"https"]) return;
+// Cờ chống đệ quy: ghi log có thể tạo NSURL mới -> gọi lại hook -> lặp vô hạn
+static __thread BOOL sFBQInLog = NO;
 
-    NSString *line = [NSString stringWithFormat:@"[FBQ-URL][%@] %@\n", source, abs];
+static void FBQLogCapturedURL(NSString *source, NSURL *url) {
+    if (!url || sFBQInLog) return;
+    NSString *absStr = url.absoluteString ?: @"";
+    if (!absStr.length) return;
+    NSString *sch = [(url.scheme ?: @"") lowercaseString];
+    if ([sch isEqualToString:@"http"] || [sch isEqualToString:@"https"] || [sch isEqualToString:@"file"]) return;
+
+    sFBQInLog = YES;
+    NSString *line = [NSString stringWithFormat:@"[FBQ-URL][%@] %@\n", source, absStr];
     FBQAppendURLLogLine(line);
+    sFBQInLog = NO;
 }
 
 static NSString *FBQReadCapturedURLs(NSUInteger maxChars) {
@@ -637,6 +642,9 @@ static void FBQInspectObjectForGroupID(id obj, NSMutableString *out, NSMutableAr
         for (unsigned int i = 0; i < ivarCount && i < 30; i++) {
             const char *iname = ivar_getName(ivars[i]);
             if (!iname) continue;
+            // Chỉ đọc ivar kiểu đối tượng (@). object_getIvar trên kiểu nguyên thuỷ sẽ crash
+            const char *enc = ivar_getTypeEncoding(ivars[i]);
+            if (!enc || enc[0] != '@') continue;
             NSString *key = [NSString stringWithUTF8String:iname];
             NSString *low = [key lowercaseString];
             BOOL interesting = [low containsString:@"id"] || [low containsString:@"group"] ||
@@ -795,15 +803,15 @@ static NSURL *WriteDump(UIView *skip) {
     NSMutableArray<AVPlayerLayer *> *ls = [NSMutableArray array];
     CollectPlayerLayers(w.layer, ls);
     for (AVPlayerLayer *l in ls) {
-        AVPlayer *p = l.player; AVAsset *as = p.currentItem.asset;
+        AVPlayer *p = l.player; AVAsset *ast = p.currentItem.asset;
         NSString *u = @"(không phải URL asset)";
-        if ([as isKindOfClass:AVURLAsset.class]) {
-            NSURL *url = ((AVURLAsset *)as).URL;
+        if ([ast isKindOfClass:AVURLAsset.class]) {
+            NSURL *url = ((AVURLAsset *)ast).URL;
             u = [NSString stringWithFormat:@"%@://%@%@", url.scheme, url.host, url.path];
         }
         [out appendFormat:@"area=%.0f rate=%.2f dur=%.1f cur=%.1f asset=%@ url=%@\n",
             VisibleArea(w, l), p.rate, CMTimeGetSeconds(p.currentItem.duration), CMTimeGetSeconds(p.currentTime),
-            NSStringFromClass(as.class), u];
+            NSStringFromClass(ast.class), u];
     }
 
     [out appendString:FBQDumpGroupCellsRuntime(w)];
@@ -939,7 +947,14 @@ static BOOL FBQActivateView(UIView *v) {
                     NSArray *targets = [gr valueForKey:@"_targets"];
                     for (id t in targets) {
                         id target = [t valueForKey:@"_target"];
-                        SEL action = NSSelectorFromString([t valueForKey:@"_action"]);
+                        // _action là SEL: KVC trả về NSValue chứ không phải NSString
+                        id av = [t valueForKey:@"_action"];
+                        SEL action = NULL;
+                        if ([av isKindOfClass:NSString.class]) {
+                            action = NSSelectorFromString((NSString *)av);
+                        } else if ([av isKindOfClass:NSValue.class]) {
+                            [(NSValue *)av getValue:&action size:sizeof(SEL)];
+                        }
                         if (target && action && [target respondsToSelector:action]) {
                             ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
                             return YES;
@@ -1191,9 +1206,9 @@ static BOOL FBQActivateView(UIView *v) {
         double mn = MAX(1.0, s.textFields[0].text.doubleValue);
         double mx = MAX(mn + 0.5, s.textFields[1].text.doubleValue);
         double ch = MIN(100.0, MAX(0.0, s.textFields[2].text.doubleValue));
-        NSInteger lim = MIN(500, MAX(0, s.textFields[3].text.integerValue));
-        NSInteger fl = MIN(200, MAX(0, s.textFields[4].text.integerValue));
-        NSInteger gl = MIN(200, MAX(0, s.textFields[5].text.integerValue));
+        NSInteger lim = MIN((NSInteger)500, MAX((NSInteger)0, s.textFields[3].text.integerValue));
+        NSInteger fl = MIN((NSInteger)200, MAX((NSInteger)0, s.textFields[4].text.integerValue));
+        NSInteger gl = MIN((NSInteger)200, MAX((NSInteger)0, s.textFields[5].text.integerValue));
         [Defs() setDouble:mn forKey:@"fbq.min"]; [Defs() setDouble:mx forKey:@"fbq.max"];
         [Defs() setDouble:ch forKey:@"fbq.chance"]; [Defs() setInteger:lim forKey:@"fbq.limit"];
         [Defs() setInteger:fl forKey:@"fbq.flimit"]; [Defs() setInteger:gl forKey:@"fbq.glimit"];
