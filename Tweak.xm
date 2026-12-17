@@ -5,7 +5,12 @@
 #import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#include <substrate.h>
+#include <dlfcn.h>
+#include <string.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 
 #pragma mark - Profile (tách dữ liệu thật: thư mục app, UserDefaults, Keychain, WebKit)
 // Profile "default" = dữ liệu gốc của app (không hook gì).
@@ -176,6 +181,106 @@ static OSStatus new_SecItemDelete(CFDictionaryRef q) {
     return orig_SecItemDelete((__bridge CFDictionaryRef)t);
 }
 
+#pragma mark Hook hàm C (không cần link Substrate)
+// Dùng MSHookFunction nếu máy có (jailbreak), nếu không thì rebind kiểu fishhook (app đã inject dylib).
+
+struct FBQRebinding { const char *name; void *replacement; };
+static struct FBQRebinding gFBQRebs[16];
+static int gFBQRebCount = 0;
+
+static void FBQRebindSection(struct section_64 *sec, intptr_t slide, struct nlist_64 *symtab,
+                             char *strtab, uint32_t *indirect, BOOL isConst) {
+    uint32_t *idx = indirect + sec->reserved1;
+    void **bind = (void **)((uintptr_t)slide + sec->addr);
+    size_t n = sec->size / sizeof(void *);
+    BOOL touched = NO;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t si = idx[i];
+        if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL ||
+            si == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+        char *name = strtab + symtab[si].n_un.n_strx;
+        if (!name[0] || !name[1]) continue;
+        for (int k = 0; k < gFBQRebCount; k++) {
+            if (strcmp(name + 1, gFBQRebs[k].name) != 0) continue;
+            if (bind[i] == gFBQRebs[k].replacement) break;
+            if (!touched) {
+                vm_protect(mach_task_self(), (vm_address_t)bind, sec->size, 0,
+                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                touched = YES;
+            }
+            bind[i] = gFBQRebs[k].replacement;
+            break;
+        }
+    }
+    if (touched && isConst)
+        vm_protect(mach_task_self(), (vm_address_t)bind, sec->size, 0, VM_PROT_READ);
+}
+
+static void FBQRebindImage(const struct mach_header *mh, intptr_t slide) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    Dl_info info;
+    if (!dladdr(mh, &info) || !info.dli_fname || !strstr(info.dli_fname, ".app/")) return; // chỉ binary/framework của app
+    const struct mach_header_64 *h = (const struct mach_header_64 *)mh;
+    struct segment_command_64 *linkedit = NULL;
+    struct symtab_command *st = NULL;
+    struct dysymtab_command *dst = NULL;
+    uintptr_t cur = (uintptr_t)h + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *sg = (struct segment_command_64 *)lc;
+            if (strcmp(sg->segname, SEG_LINKEDIT) == 0) linkedit = sg;
+        } else if (lc->cmd == LC_SYMTAB) st = (struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dst = (struct dysymtab_command *)lc;
+        cur += lc->cmdsize;
+    }
+    if (!linkedit || !st || !dst || !dst->nindirectsyms) return;
+    uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    struct nlist_64 *symtab = (struct nlist_64 *)(base + st->symoff);
+    char *strtab = (char *)(base + st->stroff);
+    uint32_t *indirect = (uint32_t *)(base + dst->indirectsymoff);
+
+    cur = (uintptr_t)h + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *sg = (struct segment_command_64 *)lc;
+            BOOL isConst = strcmp(sg->segname, "__DATA_CONST") == 0;
+            if (isConst || strcmp(sg->segname, "__DATA") == 0) {
+                struct section_64 *secs = (struct section_64 *)((uintptr_t)sg + sizeof(struct segment_command_64));
+                for (uint32_t j = 0; j < sg->nsects; j++) {
+                    uint32_t type = secs[j].flags & SECTION_TYPE;
+                    if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS)
+                        FBQRebindSection(&secs[j], slide, symtab, strtab, indirect, isConst);
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+}
+
+static void FBQRebind(const char *name, void *repl) {
+    if (gFBQRebCount >= 16) return;
+    gFBQRebs[gFBQRebCount].name = name;
+    gFBQRebs[gFBQRebCount].replacement = repl;
+    gFBQRebCount++;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ _dyld_register_func_for_add_image(FBQRebindImage); });
+    for (uint32_t i = 0; i < _dyld_image_count(); i++)
+        FBQRebindImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+}
+
+typedef void (*FBQMSHookFn)(void *symbol, void *replace, void **result);
+
+static void FBQHookFunc(const char *name, void *repl, void **orig) {
+    void *sym = dlsym(RTLD_DEFAULT, name);
+    if (!sym) return;
+    FBQMSHookFn ms = (FBQMSHookFn)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (ms) { ms(sym, repl, orig); return; }
+    *orig = sym;               // hàm gốc lấy từ dlsym (an toàn với lazy pointer chưa bind)
+    FBQRebind(name, repl);
+}
+
 #pragma mark Hook Objective-C
 
 static void FBQHookInstance(Class c, SEL sel, id (^make)(IMP orig)) {
@@ -262,6 +367,23 @@ __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
         gFBQProfile = cur.length ? cur : @"default";
         if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không can thiệp
 
+        // Chống crash lặp: nếu lần mở trước chưa "ổn định" (flag còn sót) -> tự quay về default
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *flag = [gFBQRealHome stringByAppendingPathComponent:@"Library/fbq_boot.flag"];
+        if ([fm fileExistsAtPath:flag]) {
+            [fm removeItemAtPath:flag error:nil];
+            NSMutableDictionary *st = FBQLoadState();
+            st[@"current"] = @"default";
+            st[@"crashRevert"] = @YES;
+            FBQSaveState(st);
+            gFBQProfile = @"default";
+            return;
+        }
+        [@"1" writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
+        });
+
         NSString *root = [gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"];
         gFBQProfileHome = [root stringByAppendingPathComponent:gFBQProfile];
         for (NSString *sub in @[@"Documents", @"Library/Caches", @"Library/Application Support",
@@ -272,13 +394,13 @@ __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
         gFBQPH = FBQNorm(gFBQProfileHome);
         gFBQKCPrefix = [NSString stringWithFormat:@"fbq.%@.", gFBQProfile];
 
-        MSHookFunction((void *)NSHomeDirectory, (void *)new_NSHomeDirectory, (void **)&orig_NSHomeDirectory);
-        MSHookFunction((void *)NSTemporaryDirectory, (void *)new_NSTemporaryDirectory, (void **)&orig_NSTemporaryDirectory);
-        MSHookFunction((void *)NSSearchPathForDirectoriesInDomains, (void *)new_NSSearchPath, (void **)&orig_NSSearchPath);
-        MSHookFunction((void *)SecItemAdd, (void *)new_SecItemAdd, (void **)&orig_SecItemAdd);
-        MSHookFunction((void *)SecItemCopyMatching, (void *)new_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
-        MSHookFunction((void *)SecItemUpdate, (void *)new_SecItemUpdate, (void **)&orig_SecItemUpdate);
-        MSHookFunction((void *)SecItemDelete, (void *)new_SecItemDelete, (void **)&orig_SecItemDelete);
+        FBQHookFunc("NSHomeDirectory", (void *)new_NSHomeDirectory, (void **)&orig_NSHomeDirectory);
+        FBQHookFunc("NSTemporaryDirectory", (void *)new_NSTemporaryDirectory, (void **)&orig_NSTemporaryDirectory);
+        FBQHookFunc("NSSearchPathForDirectoriesInDomains", (void *)new_NSSearchPath, (void **)&orig_NSSearchPath);
+        FBQHookFunc("SecItemAdd", (void *)new_SecItemAdd, (void **)&orig_SecItemAdd);
+        FBQHookFunc("SecItemCopyMatching", (void *)new_SecItemCopyMatching, (void **)&orig_SecItemCopyMatching);
+        FBQHookFunc("SecItemUpdate", (void *)new_SecItemUpdate, (void **)&orig_SecItemUpdate);
+        FBQHookFunc("SecItemDelete", (void *)new_SecItemDelete, (void **)&orig_SecItemDelete);
         FBQInstallObjCHooks();
     }
 }
@@ -642,6 +764,13 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSMutableDictionary *st = FBQLoadState();
+        if ([st[@"crashRevert"] boolValue]) {
+            [st removeObjectForKey:@"crashRevert"];
+            FBQSaveState(st);
+            [self toast:@"Profile bị lỗi lúc mở → đã quay về default"];
+            return;
+        }
         [self toast:[NSString stringWithFormat:@"Profile: %@", FBQCurrentProfile()]];
     });
 }
