@@ -1,4 +1,4 @@
-// FBQuickTweak v3.12
+// FBQuickTweak v3.121
 // Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
