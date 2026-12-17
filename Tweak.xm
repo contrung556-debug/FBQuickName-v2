@@ -495,6 +495,210 @@ static UIScrollView *BestScrollView(UIWindow *win) {
     return best;
 }
 
+// visited: tránh duyệt một đối tượng nhiều lần (accessibilityElements + subviews)
+static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, NSHashTable *visited, int depth) {
+    if (!obj || depth > 25) return;
+    if ([visited containsObject:obj]) return;
+    [visited addObject:obj];
+
+    if ([obj respondsToSelector:@selector(accessibilityLabel)]) {
+        NSString *l = [obj accessibilityLabel];
+        if (l.length) [out addObject:l];
+    }
+    if ([obj isKindOfClass:UILabel.class]) {
+        NSString *t = ((UILabel *)obj).text;
+        if (t.length) [out addObject:t];
+    }
+    if ([obj respondsToSelector:@selector(accessibilityElements)]) {
+        NSArray *elems = [obj accessibilityElements];
+        for (id el in elems) CollectStringsDeep(el, out, visited, depth + 1);
+    }
+    if ([obj isKindOfClass:UIView.class]) {
+        for (UIView *sub in ((UIView *)obj).subviews) {
+            CollectStringsDeep(sub, out, visited, depth + 1);
+        }
+    }
+}
+
+#pragma mark - Dò URL Scheme
+
+static NSString *FBQURLSnifferLogPath(void) {
+    NSString *base = gFBQProfileHome ?: NSHomeDirectory();
+    return [base stringByAppendingPathComponent:@"tmp/fbq_urls.log"];
+}
+
+static void FBQAppendURLLogLine(NSString *line) {
+    if (!line.length) return;
+    NSLog(@"%@", line);
+    NSString *path = FBQURLSnifferLogPath();
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    }
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+}
+
+static void FBQLogCapturedURL(NSString *source, NSURL *url) {
+    if (!url) return;
+    NSString *abs = url.absoluteString ?: @"";
+    if (!abs.length) return;
+    NSString *sch = [[url.scheme ?: @""] lowercaseString];
+    if ([sch isEqualToString:@"http"] || [sch isEqualToString:@"https"]) return;
+
+    NSString *line = [NSString stringWithFormat:@"[FBQ-URL][%@] %@\n", source, abs];
+    FBQAppendURLLogLine(line);
+}
+
+static NSString *FBQReadCapturedURLs(NSUInteger maxChars) {
+    NSString *path = FBQURLSnifferLogPath();
+    NSString *raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!raw.length) return @"(Chưa ghi nhận URL scheme nào)";
+    if (maxChars > 0 && raw.length > maxChars) {
+        return [raw substringFromIndex:(raw.length - maxChars)];
+    }
+    return raw;
+}
+
+static void FBQInstallURLSniffer(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL selOpen = @selector(openURL:options:completionHandler:);
+        Method mOpen = class_getInstanceMethod(UIApplication.class, selOpen);
+        if (mOpen) {
+            IMP origOpen = method_getImplementation(mOpen);
+            method_setImplementation(mOpen, imp_implementationWithBlock(^void(UIApplication *app, NSURL *url, NSDictionary *opts, void (^comp)(BOOL)) {
+                FBQLogCapturedURL(@"openURL", url);
+                ((void (*)(id, SEL, id, id, id))origOpen)(app, selOpen, url, opts, comp);
+            }));
+        }
+
+        SEL selInitStr = @selector(initWithString:);
+        Method mInit = class_getInstanceMethod(NSURL.class, selInitStr);
+        if (mInit) {
+            IMP origInit = method_getImplementation(mInit);
+            method_setImplementation(mInit, imp_implementationWithBlock(^id(NSURL *selfObj, NSString *str) {
+                NSURL *res = ((id (*)(id, SEL, id))origInit)(selfObj, selInitStr, str);
+                if (str.length && ![str hasPrefix:@"http://"] && ![str hasPrefix:@"https://"]) {
+                    FBQLogCapturedURL(@"NSURL", res);
+                }
+                return res;
+            }));
+        }
+    });
+}
+
+#pragma mark - Dò UID / ID Nhóm
+
+static NSString *FBQGroupNameInRow(UIView *row) {
+    if (!row) return @"";
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    CollectStringsDeep(row, texts, visited, 0);
+    for (NSString *t in texts) {
+        NSString *l = Norm(t);
+        if (!l.length) continue;
+        if ([l hasPrefix:Norm(@"ghim nhóm")] || [l hasPrefix:@"pin group"]) continue;
+        if ([l containsString:Norm(@"bài viết mới")] || [l containsString:@"new post"]) continue;
+        return t;
+    }
+    return @"";
+}
+
+static NSString *FBQExtractNumericGroupID(NSString *text) {
+    if (!text.length) return nil;
+    NSArray<NSString *> *patterns = @[
+        @"(?:group[_-]?id|groups/|profile/)(\\d{6,20})",
+        @"\\b(\\d{9,20})\\b"
+    ];
+    for (NSString *pat in patterns) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pat options:NSRegularExpressionCaseInsensitive error:nil];
+        NSTextCheckingResult *m = [re firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+        if (m && m.numberOfRanges >= 2) {
+            return [text substringWithRange:[m rangeAtIndex:1]];
+        }
+    }
+    return nil;
+}
+
+static void FBQInspectObjectForGroupID(id obj, NSMutableString *out, NSMutableArray<NSString *> *foundIDs, NSHashTable *seen, int depth) {
+    if (!obj || depth > 2) return;
+    if ([seen containsObject:obj]) return;
+    [seen addObject:obj];
+
+    @try {
+        Class cls = [obj class];
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(cls, &ivarCount);
+        for (unsigned int i = 0; i < ivarCount && i < 30; i++) {
+            const char *iname = ivar_getName(ivars[i]);
+            if (!iname) continue;
+            NSString *key = [NSString stringWithUTF8String:iname];
+            NSString *low = [key lowercaseString];
+            BOOL interesting = [low containsString:@"id"] || [low containsString:@"group"] ||
+                               [low containsString:@"uid"] || [low containsString:@"model"] ||
+                               [low containsString:@"item"] || [low containsString:@"url"] ||
+                               [low containsString:@"uri"] || [low containsString:@"context"];
+            if (!interesting) continue;
+
+            id val = object_getIvar(obj, ivars[i]);
+            if ([val isKindOfClass:NSString.class]) {
+                NSString *s = (NSString *)val;
+                if (s.length && s.length < 160) {
+                    [out appendFormat:@"    ivar %@ = \"%@\"\n", key, s];
+                    NSString *gid = FBQExtractNumericGroupID(s);
+                    if (gid.length && ![foundIDs containsObject:gid]) [foundIDs addObject:gid];
+                }
+            } else if ([val isKindOfClass:NSNumber.class]) {
+                NSString *s = [(NSNumber *)val stringValue];
+                [out appendFormat:@"    ivar %@ = %@\n", key, s];
+                if (s.length >= 8 && ![foundIDs containsObject:s]) [foundIDs addObject:s];
+            } else if (val && ([low containsString:@"model"] || [low containsString:@"group"] || [low containsString:@"item"])) {
+                [out appendFormat:@"    ivar %@ = <%@>\n", key, NSStringFromClass([val class])];
+                FBQInspectObjectForGroupID(val, out, foundIDs, seen, depth + 1);
+            }
+        }
+        if (ivars) free(ivars);
+    } @catch (__unused NSException *e) {}
+}
+
+static NSString *FBQDumpGroupCellsRuntime(UIWindow *win) {
+    if (!win) return @"";
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
+    NSMutableString *info = [NSMutableString stringWithString:@"\n== GROUP ROWS RUNTIME INSPECT ==\n"];
+    NSInteger idx = 0;
+    for (UIView *v in all) {
+        if (![v.accessibilityIdentifier isEqualToString:@"your-groups-row-component"]) continue;
+        NSString *gname = FBQGroupNameInRow(v);
+        NSMutableArray<NSString *> *found = [NSMutableArray array];
+        NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        NSMutableString *detail = [NSMutableString string];
+
+        FBQInspectObjectForGroupID(v, detail, found, seen, 0);
+        UIView *cur = v.superview;
+        int up = 0;
+        while (cur && cur != win && up < 8) {
+            NSString *cname = NSStringFromClass(cur.class);
+            if ([cname containsString:@"Cell"] || [cname containsString:@"Hosting"] || [cname containsString:@"Controller"]) {
+                [detail appendFormat:@"  ancestor(%d): %@\n", up, cname];
+                FBQInspectObjectForGroupID(cur, detail, found, seen, 0);
+            }
+            cur = cur.superview;
+            up++;
+        }
+
+        NSString *idsJoined = found.count ? [found componentsJoinedByString:@", "] : @"(không thấy ID số)";
+        [info appendFormat:@"[Row #%ld] name=\"%@\" -> candidates=[%@]\n%@",
+         (long)idx++, gname, idsJoined, detail];
+    }
+    return info;
+}
+
 #pragma mark - Video (AVPlayerLayer)
 
 static void CollectPlayerLayers(CALayer *l, NSMutableArray<AVPlayerLayer *> *out) {
@@ -601,6 +805,10 @@ static NSURL *WriteDump(UIView *skip) {
             VisibleArea(w, l), p.rate, CMTimeGetSeconds(p.currentItem.duration), CMTimeGetSeconds(p.currentTime),
             NSStringFromClass(as.class), u];
     }
+
+    [out appendString:FBQDumpGroupCellsRuntime(w)];
+    [out appendFormat:@"\n== CAPTURED URL SCHEMES ==\n%@\n", FBQReadCapturedURLs(4000)];
+
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"fbq_dump_%d.txt", (int)NSDate.date.timeIntervalSince1970]];
     [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -651,31 +859,6 @@ static NSInteger ExtractMutualFromString(NSString *s) {
     if (!m || m.numberOfRanges < 2) return -1;
     NSString *numStr = [n substringWithRange:[m rangeAtIndex:1]];
     return numStr.integerValue;
-}
-
-// visited: tránh duyệt một đối tượng nhiều lần (accessibilityElements + subviews)
-static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, NSHashTable *visited, int depth) {
-    if (!obj || depth > 25) return;
-    if ([visited containsObject:obj]) return;
-    [visited addObject:obj];
-
-    if ([obj respondsToSelector:@selector(accessibilityLabel)]) {
-        NSString *l = [obj accessibilityLabel];
-        if (l.length) [out addObject:l];
-    }
-    if ([obj isKindOfClass:UILabel.class]) {
-        NSString *t = ((UILabel *)obj).text;
-        if (t.length) [out addObject:t];
-    }
-    if ([obj respondsToSelector:@selector(accessibilityElements)]) {
-        NSArray *elems = [obj accessibilityElements];
-        for (id el in elems) CollectStringsDeep(el, out, visited, depth + 1);
-    }
-    if ([obj isKindOfClass:UIView.class]) {
-        for (UIView *sub in ((UIView *)obj).subviews) {
-            CollectStringsDeep(sub, out, visited, depth + 1);
-        }
-    }
 }
 
 static UIView *FindFriendCellContainer(UIView *btn, UIWindow *win) {
@@ -794,6 +977,7 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)install {
+    FBQInstallURLSniffer();
     [Defs() registerDefaults:@{ @"fbq.min": @4.0, @"fbq.max": @9.0, @"fbq.chance": @35.0, @"fbq.limit": @40,
                                 @"fbq.hide": @NO, @"fbq.friendBtn": @NO, @"fbq.groupBtn": @NO,
                                 @"fbq.glimit": @10, @"fbq.flimit": @15, @"fbq.reelsWait": @YES, @"fbq.speed": @1.0 }];
