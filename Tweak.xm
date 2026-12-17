@@ -618,13 +618,6 @@ static BOOL IsLikeCandidate(NSString *ident, NSString *label, UIAccessibilityTra
     return [l hasPrefix:Norm(@"thích")] || [l hasPrefix:@"like"];
 }
 
-static NSInteger CountToday(NSString *dayKey, NSString *key) {
-    if (![[Defs() stringForKey:dayKey] isEqualToString:TodayKey()]) {
-        [Defs() setObject:TodayKey() forKey:dayKey]; [Defs() setInteger:0 forKey:key];
-    }
-    return [Defs() integerForKey:key];
-}
-
 static BOOL IsJoinGroupLabel(NSString *label) {
     NSString *l = Norm(label); if (!l.length) return NO;
     for (NSString *bad in @[@"hủy", @"huỷ", @"cancel", @"rời", @"leave", @"chờ", @"pending", @"đã ",
