@@ -444,6 +444,15 @@ static NSInteger FriendsToday(void) {
 }
 static void BumpFriends(void) { [Defs() setInteger:FriendsToday() + 1 forKey:@"fbq.friends"]; }
 
+static NSInteger CfgGroupLimit(void) { return [Defs() integerForKey:@"fbq.glimit"]; }
+static NSInteger GroupsToday(void) {
+    if (![[Defs() stringForKey:@"fbq.gday"] isEqualToString:TodayKey()]) {
+        [Defs() setObject:TodayKey() forKey:@"fbq.gday"]; [Defs() setInteger:0 forKey:@"fbq.groups"];
+    }
+    return [Defs() integerForKey:@"fbq.groups"];
+}
+static void BumpGroups(void) { [Defs() setInteger:GroupsToday() + 1 forKey:@"fbq.groups"]; }
+
 #pragma mark - Helpers
 
 static NSString *Norm(NSString *s) { return [[s precomposedStringWithCanonicalMapping] lowercaseString] ?: @""; }
@@ -709,14 +718,75 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     return best;
 }
 
+static UIView *FindGroupCellContainer(UIView *btn, UIWindow *win) {
+    UIView *cur = btn.superview;
+    UIView *fallback = btn.superview;
+    int steps = 0;
+    while (cur && cur != win && steps < 14) {
+        CGRect r = [cur convertRect:cur.bounds toView:win];
+        if (r.size.width >= win.bounds.size.width * 0.85 && r.size.height >= 60 && r.size.height <= 140) {
+            fallback = cur;
+        }
+        cur = cur.superview;
+        steps++;
+    }
+    return fallback;
+}
+
+static NSString *GroupTitleForJoinButton(UIView *btn, UIWindow *win) {
+    UIView *container = FindGroupCellContainer(btn, win);
+    if (!container) return @"";
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    CollectStringsDeep(container, texts, visited, 0);
+    for (NSString *t in texts) {
+        NSString *l = Norm(t);
+        if (!l.length || [l hasPrefix:Norm(@"tham gia")] || [l hasPrefix:@"join"]) continue;
+        return t;
+    }
+    return @"";
+}
+
+static BOOL FBQActivateView(UIView *v) {
+    if (!v) return NO;
+    if ([v accessibilityActivate]) return YES;
+    if ([v isKindOfClass:UIControl.class]) {
+        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return YES;
+    }
+    UIView *cur = v;
+    for (int i = 0; i < 6 && cur; i++) {
+        for (UIGestureRecognizer *gr in cur.gestureRecognizers) {
+            if (!gr.enabled) continue;
+            if ([gr isKindOfClass:UITapGestureRecognizer.class]) {
+                @try {
+                    NSArray *targets = [gr valueForKey:@"_targets"];
+                    for (id t in targets) {
+                        id target = [t valueForKey:@"_target"];
+                        SEL action = NSSelectorFromString([t valueForKey:@"_action"]);
+                        if (target && action && [target respondsToSelector:action]) {
+                            ((void (*)(id, SEL, id))objc_msgSend)(target, action, gr);
+                            return YES;
+                        }
+                    }
+                } @catch (__unused NSException *e) {}
+            }
+        }
+        cur = cur.superview;
+    }
+    return NO;
+}
+
 #pragma mark - Controller
 
 @interface FBQController : NSObject
-@property (nonatomic) BOOL running, likeMode, speedTouched, batchFriendRunning;
+@property (nonatomic) BOOL running, likeMode, speedTouched, batchFriendRunning, batchGroupRunning;
 @property (nonatomic) NSUInteger generation;
 @property (nonatomic) NSInteger batchFriendRemaining, batchFriendScrollTries;
+@property (nonatomic) NSInteger batchGroupRemaining, batchGroupScrollTries;
 @property (nonatomic) CFTimeInterval lastScroll;
 @property (nonatomic, strong) NSMutableSet<NSString *> *triedFriendKeys;
+@property (nonatomic, strong) NSMutableSet<NSString *> *triedGroupKeys;
 @property (nonatomic, strong) UIButton *button, *friendButton, *groupButton;
 + (instancetype)shared;
 - (void)install;
@@ -795,7 +865,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
     [b setTitle:@"👥+" forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:16];
-    [b addTarget:self action:@selector(joinGroupOnce) forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:@selector(promptJoinGroupsBatch) forControlEvents:UIControlEventTouchUpInside];
     [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)]];
     self.groupButton = b;
 }
@@ -877,6 +947,7 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
 - (void)showMenu {
     self.running = NO;
     self.batchFriendRunning = NO;
+    self.batchGroupRunning = NO;
     NSString *msg = [NSString stringWithFormat:@"Like hôm nay: %ld/%ld", (long)LikesToday(), (long)CfgLimit()];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"FBQuick" message:msg
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
@@ -1228,52 +1299,137 @@ static NSInteger MutualCountForAddButton(UIView *btn, UIWindow *win) {
     });
 }
 
-#pragma mark Tham gia nhóm
+#pragma mark Tham gia nhóm hàng loạt
 
-- (void)joinGroupOnce {
-    [self tapOnce:^BOOL(NSString *l) { return IsJoinGroupLabel(l); }
-        notFound:@"Không thấy nút Tham gia trên màn hình" done:@"Đã bấm tham gia"
-          dayKey:@"fbq.gday" countKey:@"fbq.groups" limit:[Defs() integerForKey:@"fbq.glimit"]];
+- (void)promptJoinGroupsBatch {
+    if (self.batchGroupRunning) {
+        self.batchGroupRunning = NO;
+        [self toast:@"Đã dừng tự tham gia nhóm"];
+        return;
+    }
+    NSInteger leftDaily = CfgGroupLimit() - GroupsToday();
+    if (leftDaily <= 0) {
+        [self toast:[NSString stringWithFormat:@"Đã đủ giới hạn %ld/ngày", (long)CfgGroupLimit()]];
+        return;
+    }
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"Tham gia nhóm hàng loạt"
+                       message:[NSString stringWithFormat:@"Tự bấm \"Tham gia\" từ trên xuống và cuộn tìm thêm.\nCòn lại hôm nay: %ld/%ld",
+                                (long)leftDaily, (long)CfgGroupLimit()]
+                preferredStyle:UIAlertControllerStyleAlert];
+
+    NSInteger defCount = MIN((NSInteger)5, leftDaily);
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Nhập số nhóm muốn tham gia (vd: 5)";
+        tf.text = [NSString stringWithFormat:@"%ld", (long)defCount];
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Bắt đầu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        UIAlertController *s = wa; if (!s) return;
+        NSInteger want = s.textFields.firstObject.text.integerValue;
+        if (want <= 0) {
+            [self toast:@"Số lượng phải lớn hơn 0"];
+            return;
+        }
+        self.batchGroupRunning = YES;
+        self.batchGroupRemaining = MIN(want, leftDaily);
+        self.batchGroupScrollTries = 0;
+        self.triedGroupKeys = [NSMutableSet set];
+        [self stepBatchJoinGroups];
+    }]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
 }
 
-- (void)tapOnce:(BOOL (^)(NSString *))matcher notFound:(NSString *)notFound done:(NSString *)done
-         dayKey:(NSString *)dayKey countKey:(NSString *)countKey limit:(NSInteger)limit {
-    if (CountToday(dayKey, countKey) >= limit) {
-        [self toast:[NSString stringWithFormat:@"Đủ %ld lượt hôm nay", (long)limit]]; return;
+- (NSString *)candidateKeyForGroupButton:(UIView *)btn win:(UIWindow *)win {
+    NSString *title = GroupTitleForJoinButton(btn, win);
+    if (title.length) return [NSString stringWithFormat:@"grp|%@", Norm(title)];
+    CGRect r = [btn convertRect:btn.bounds toView:win];
+    return [NSString stringWithFormat:@"%@|%.0f|%.0f", btn.accessibilityLabel ?: @"", r.origin.x, r.origin.y];
+}
+
+- (void)stepBatchJoinGroups {
+    if (!self.batchGroupRunning) return;
+    if (self.batchGroupRemaining <= 0 || GroupsToday() >= CfgGroupLimit()) {
+        self.batchGroupRunning = NO;
+        [self toast:[NSString stringWithFormat:@"Hoàn tất nhóm! Hôm nay: %ld/%ld", (long)GroupsToday(), (long)CfgGroupLimit()]];
+        return;
     }
-    UIWindow *win = HostWindow(); if (!win) return;
+
+    UIWindow *win = HostWindow();
+    if (!win) { self.batchGroupRunning = NO; return; }
+
     NSMutableArray<UIView *> *all = [NSMutableArray array];
     CollectViews(win, all);
 
     CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(100, 0, 60, 0));
-    UIView *best = nil; CGFloat bestY = CGFLOAT_MAX;
+    UIView *best = nil;
+    CGFloat bestY = CGFLOAT_MAX;
+    NSString *bestKey = nil;
+
     for (UIView *v in all) {
         if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
-        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
-        if (!matcher(v.accessibilityLabel)) continue;
+        if (!IsJoinGroupLabel(v.accessibilityLabel)) continue;
+
         CGRect r = [v convertRect:v.bounds toView:win];
+        if (r.size.width < 30 || r.size.height < 18) continue;
         CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
         if (!CGRectContainsPoint(zone, c)) continue;
-        if (c.y < bestY) { bestY = c.y; best = v; }
+
+        NSString *key = [self candidateKeyForGroupButton:v win:win];
+        if ([self.triedGroupKeys containsObject:key]) continue;
+
+        if (c.y < bestY) {
+            bestY = c.y;
+            best = v;
+            bestKey = key;
+        }
     }
-    if (!best) { [self toast:notFound]; return; }
+
+    if (!best) {
+        UIScrollView *sv = BestScrollView(win);
+        CGFloat maxY = sv ? (sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height) : 0;
+        if (sv && self.batchGroupScrollTries < 12 && sv.contentOffset.y < maxY - 2) {
+            self.batchGroupScrollTries++;
+            CGFloat nextY = MIN(sv.contentOffset.y + sv.bounds.size.height * 0.75, maxY);
+            [UIView animateWithDuration:0.45 animations:^{
+                sv.contentOffset = CGPointMake(sv.contentOffset.x, nextY);
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self stepBatchJoinGroups];
+            });
+        } else {
+            self.batchGroupRunning = NO;
+            [self toast:[NSString stringWithFormat:@"Hết nút Tham gia (còn thiếu %ld)", (long)self.batchGroupRemaining]];
+        }
+        return;
+    }
+
+    self.batchGroupScrollTries = 0;
+    [self.triedGroupKeys addObject:bestKey];
 
     NSString *before = best.accessibilityLabel ?: @"";
-    BOOL ok = [best accessibilityActivate];
-    if (!ok && [best isKindOfClass:UIControl.class])
-        [(UIControl *)best sendActionsForControlEvents:UIControlEventTouchUpInside];
+    BOOL ok = FBQActivateView(best);
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.batchGroupRunning) return;
         BOOL changed = best.window == nil || best.hidden ||
                        ![before isEqualToString:best.accessibilityLabel ?: @""];
         if (changed) {
-            NSInteger n = CountToday(dayKey, countKey) + 1;
-            [Defs() setInteger:n forKey:countKey];
-            [self toast:[NSString stringWithFormat:@"%@ ✓ (%ld/%ld)", done, (long)n, (long)limit]];
+            BumpGroups();
+            self.batchGroupRemaining--;
+            [self toast:[NSString stringWithFormat:@"Đã tham gia • Còn %ld (%ld/%ld)",
+                         (long)self.batchGroupRemaining, (long)GroupsToday(), (long)CfgGroupLimit()]];
         } else {
-            [self toast:@"Đã bấm nhưng chưa đổi trạng thái"];
+            NSLog(@"[FBQ] group join activate=%d changed=0 label=%@ key=%@", ok, before, bestKey);
         }
-        NSLog(@"[FBQ] tapOnce activate=%d changed=%d label=%@", ok, changed, before);
+        double delay = 1.0 + Rand01() * 1.1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self stepBatchJoinGroups];
+        });
     });
 }
 
