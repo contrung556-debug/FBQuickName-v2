@@ -333,6 +333,71 @@ static void FBQHookFunc(const char *name, void *repl, void **orig) {
     FBQRebind(name, repl);
 }
 
+#pragma mark Sửa nhóm Keychain cho bản sideload
+// Facebook tự ghi token vào nhóm Keychain của bản chính hãng (vd T84QZS65DQ.platformFamily,
+// lấy từ entitlement keychain-access-groups lúc Apple build). Bản ký lại (ESign/AltStore...)
+// không có quyền với nhóm đó -> chính SecItemAdd của Facebook thất bại -> mất đăng nhập
+// NGAY CẢ KHI KHÔNG đổi profile. Cách sửa: dò nhóm thật mà bản ký lại được phép dùng,
+// rồi ép mọi lời gọi SecItem* (của Facebook lẫn của tweak) dùng đúng nhóm đó.
+
+static NSString *gFBQRealKCGroup;
+
+static void FBQResolveKCGroup(void) {
+    NSString *acc = [NSUUID UUID].UUIDString;
+    NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                           (__bridge id)kSecAttrService: @"fbq.probe",
+                           (__bridge id)kSecAttrAccount: acc,
+                           (__bridge id)kSecValueData: [@"x" dataUsingEncoding:NSUTF8StringEncoding],
+                           (__bridge id)kSecReturnAttributes: @YES };
+    CFTypeRef res = NULL;
+    if (SecItemAdd((__bridge CFDictionaryRef)add, &res) == errSecSuccess && res) {
+        NSDictionary *attrs = (__bridge_transfer NSDictionary *)res;
+        id g = attrs[(__bridge id)kSecAttrAccessGroup];
+        if ([g isKindOfClass:NSString.class] && [(NSString *)g length]) gFBQRealKCGroup = g;
+    }
+    SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                              (__bridge id)kSecAttrService: @"fbq.probe",
+                                              (__bridge id)kSecAttrAccount: acc });
+}
+
+static NSDictionary *FBQFixGroup(CFDictionaryRef cf) {
+    NSDictionary *q = (__bridge NSDictionary *)cf;
+    if (![q isKindOfClass:NSDictionary.class] || !gFBQRealKCGroup.length) return q;
+    id g = q[(__bridge id)kSecAttrAccessGroup];
+    if (![g isKindOfClass:NSString.class] || [g isEqualToString:gFBQRealKCGroup]) return q;
+    NSMutableDictionary *m = [q mutableCopy];
+    m[(__bridge id)kSecAttrAccessGroup] = gFBQRealKCGroup;
+    return m;
+}
+
+static OSStatus (*fbq_orig_SecItemAdd)(CFDictionaryRef, CFTypeRef *);
+static OSStatus fbq_new_SecItemAdd(CFDictionaryRef a, CFTypeRef *r) {
+    return fbq_orig_SecItemAdd((__bridge CFDictionaryRef)FBQFixGroup(a), r);
+}
+static OSStatus (*fbq_orig_SecItemCopyMatching)(CFDictionaryRef, CFTypeRef *);
+static OSStatus fbq_new_SecItemCopyMatching(CFDictionaryRef q, CFTypeRef *r) {
+    return fbq_orig_SecItemCopyMatching((__bridge CFDictionaryRef)FBQFixGroup(q), r);
+}
+static OSStatus (*fbq_orig_SecItemUpdate)(CFDictionaryRef, CFDictionaryRef);
+static OSStatus fbq_new_SecItemUpdate(CFDictionaryRef q, CFDictionaryRef u) {
+    return fbq_orig_SecItemUpdate((__bridge CFDictionaryRef)FBQFixGroup(q), (__bridge CFDictionaryRef)FBQFixGroup(u));
+}
+static OSStatus (*fbq_orig_SecItemDelete)(CFDictionaryRef);
+static OSStatus fbq_new_SecItemDelete(CFDictionaryRef q) {
+    return fbq_orig_SecItemDelete((__bridge CFDictionaryRef)FBQFixGroup(q));
+}
+
+// Gọi SỚM NHẤT có thể (trước FBQSyncKeychain và trước khi Facebook đụng Keychain lần đầu).
+static void FBQInstallKeychainFix(void) {
+    FBQResolveKCGroup();                       // phải dò nhóm TRƯỚC khi hook, tránh tự hook chính mình
+    if (!gFBQRealKCGroup.length) return;       // không dò được -> không can thiệp, tránh làm hỏng thêm
+    FBQHookFunc("SecItemAdd", (void *)fbq_new_SecItemAdd, (void **)&fbq_orig_SecItemAdd);
+    FBQHookFunc("SecItemCopyMatching", (void *)fbq_new_SecItemCopyMatching, (void **)&fbq_orig_SecItemCopyMatching);
+    FBQHookFunc("SecItemUpdate", (void *)fbq_new_SecItemUpdate, (void **)&fbq_orig_SecItemUpdate);
+    FBQHookFunc("SecItemDelete", (void *)fbq_new_SecItemDelete, (void **)&fbq_orig_SecItemDelete);
+}
+
+
 #pragma mark Hook Objective-C
 
 static void FBQHookInstance(Class c, SEL sel, id (^make)(IMP orig)) {
@@ -437,6 +502,7 @@ __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
             }
         }
 
+        FBQInstallKeychainFix();   // sửa nhóm Keychain cho bản sideload (chạy ở MỌI profile, kể cả default)
         FBQSyncKeychain();   // keychain luôn khớp với profile đang dùng (kể cả khi vừa tự quay về default)
         if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không hook gì thêm
 
