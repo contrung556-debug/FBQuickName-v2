@@ -1,4 +1,4 @@
-// FBQuickTweak v3.121
+// FBQuickTweak v3.122
 // Chạm nút = bật/tắt tự cuộn | Nhấn giữ = menu | Kéo = di chuyển nút
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -20,6 +20,7 @@ static NSString *gFBQProfile;       // profile đang dùng
 static NSString *gFBQProfileHome;   // thư mục riêng của profile (nil nếu default)
 static NSString *gFBQRH, *gFBQPH;   // bản chuẩn hoá (bỏ /private) để so sánh
 static NSUserDefaults *gFBQDefaults;
+static NSString *FBQKCPath(NSString *name);
 
 static NSString *FBQNorm(NSString *p) {
     return [p hasPrefix:@"/private/var/"] ? [p substringFromIndex:8] : p;
@@ -83,6 +84,7 @@ static BOOL FBQDeleteProfile(NSString *name) {
     FBQSaveState(st);
     NSString *dir = [[gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"] stringByAppendingPathComponent:name];
     [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:FBQKCPath(name) error:nil];
     return YES;
 }
 
@@ -126,114 +128,109 @@ static NSArray<NSString *> *new_NSSearchPath(NSSearchPathDirectory d, NSSearchPa
     return o;
 }
 
-#pragma mark Keychain: lưu/khôi phục theo profile (thay cho hook SecItem*)
+#pragma mark Keychain (sao lưu / khôi phục theo profile)
+// Keychain chỉ chứa dữ liệu của profile đang dùng. Khi đổi profile, lần mở app sau sẽ:
+// lưu keychain của profile cũ ra file -> xoá -> nạp keychain của profile mới.
 
-static NSArray<NSString *> *FBQKCClasses(void) {
-    return @[(__bridge NSString *)kSecClassGenericPassword, (__bridge NSString *)kSecClassInternetPassword];
+static NSArray *FBQKCClasses(void) {
+    return @[(__bridge id)kSecClassGenericPassword, (__bridge id)kSecClassInternetPassword];
 }
-static NSArray<NSString *> *FBQKCKeys(void) {
-    return @[(__bridge NSString *)kSecAttrAccount, (__bridge NSString *)kSecAttrService,
-             (__bridge NSString *)kSecAttrServer, (__bridge NSString *)kSecAttrProtocol,
-             (__bridge NSString *)kSecAttrPort, (__bridge NSString *)kSecAttrPath,
-             (__bridge NSString *)kSecAttrAuthenticationType, (__bridge NSString *)kSecAttrSecurityDomain,
-             (__bridge NSString *)kSecAttrLabel, (__bridge NSString *)kSecAttrDescription,
-             (__bridge NSString *)kSecAttrComment, (__bridge NSString *)kSecAttrGeneric,
-             (__bridge NSString *)kSecAttrAccessible, (__bridge NSString *)kSecAttrSynchronizable,
-             (__bridge NSString *)kSecAttrIsInvisible, (__bridge NSString *)kSecAttrType,
-             (__bridge NSString *)kSecAttrCreator];
+static NSArray *FBQKCKeepKeys(void) {
+    return @[(__bridge id)kSecAttrAccessGroup, (__bridge id)kSecAttrAccessible, (__bridge id)kSecAttrService,
+             (__bridge id)kSecAttrAccount, (__bridge id)kSecAttrServer, (__bridge id)kSecAttrProtocol,
+             (__bridge id)kSecAttrPort, (__bridge id)kSecAttrPath, (__bridge id)kSecAttrAuthenticationType,
+             (__bridge id)kSecAttrSecurityDomain, (__bridge id)kSecAttrLabel, (__bridge id)kSecAttrDescription,
+             (__bridge id)kSecAttrComment, (__bridge id)kSecAttrCreator, (__bridge id)kSecAttrType,
+             (__bridge id)kSecAttrGeneric, (__bridge id)kSecAttrIsInvisible, (__bridge id)kSecValueData];
 }
-static NSString *FBQKCFile(NSString *profile) {
-    NSString *dir = [[gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"] stringByAppendingPathComponent:profile];
-    FBQMkdir(dir);
-    return [dir stringByAppendingPathComponent:@"keychain.data"];
+
+static NSString *FBQKCPath(NSString *name) {
+    NSString *root = [gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"];
+    return [root stringByAppendingPathComponent:[NSString stringWithFormat:@"_kc_%@.plist", name]];
 }
-// Lưu Keychain của profile `from`, xoá sạch, nạp Keychain của profile `to`.
-// Trả NO (và không xoá gì) nếu không lưu được.
-static BOOL FBQKCSwap(NSString *from, NSString *to) {
-    NSMutableArray *items = [NSMutableArray array];
-    for (NSString *cls in FBQKCClasses()) {
+
+static NSArray *FBQKCExport(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (id cls in FBQKCClasses()) {
         NSDictionary *q = @{ (__bridge id)kSecClass: cls,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
-            (__bridge id)kSecReturnAttributes: @YES, (__bridge id)kSecReturnData: @YES,
-            (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny };
+                             (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+                             (__bridge id)kSecReturnAttributes: @YES,
+                             (__bridge id)kSecReturnData: @YES };
         CFTypeRef res = NULL;
-        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &res);
-        if (st == errSecItemNotFound) continue;
-        if (st != errSecSuccess || !res) return NO;          // lỗi lạ -> huỷ, không xoá gì
-        for (NSDictionary *it in (__bridge_transfer NSArray *)res) {
-            id tag = it[(__bridge id)kSecAttrService] ?: it[(__bridge id)kSecAttrServer] ?: it[(__bridge id)kSecAttrAccount];
-            if ([tag isKindOfClass:NSString.class] && [(NSString *)tag hasPrefix:@"fbq."]) continue;   // rác từ bản hook cũ
-            NSMutableDictionary *m = [NSMutableDictionary dictionary];
-            m[@"__class"] = cls;
-            for (NSString *k in FBQKCKeys()) { id v = it[k]; if (v) m[k] = v; }
-            id data = it[(__bridge id)kSecValueData]; if (data) m[@"__data"] = data;
-            id grp = it[(__bridge id)kSecAttrAccessGroup]; if (grp) m[@"__group"] = grp;
-            [items addObject:m];
-        }
-    }
-    NSData *blob = [NSKeyedArchiver archivedDataWithRootObject:items requiringSecureCoding:NO error:nil];
-    if (!blob || ![blob writeToFile:FBQKCFile(from)
-                            options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication)
-                              error:nil]) return NO;
-
-    for (NSString *cls in FBQKCClasses())
-        SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass: cls,
-            (__bridge id)kSecAttrSynchronizable: (__bridge id)kSecAttrSynchronizableAny });
-
-    NSData *d = [NSData dataWithContentsOfFile:FBQKCFile(to)];
-    if (d) {
-        NSSet *types = [NSSet setWithObjects:NSArray.class, NSDictionary.class, NSString.class,
-                        NSData.class, NSDate.class, NSNumber.class, nil];
-        id saved = [NSKeyedUnarchiver unarchivedObjectOfClasses:types fromData:d error:nil];
-        for (NSDictionary *m in ([saved isKindOfClass:NSArray.class] ? saved : @[])) {
-            NSMutableDictionary *a = [NSMutableDictionary dictionary];
-            a[(__bridge id)kSecClass] = m[@"__class"];
-            for (NSString *k in FBQKCKeys()) if (m[k]) a[k] = m[k];
-            if (m[@"__data"]) a[(__bridge id)kSecValueData] = m[@"__data"];
-            if (m[@"__group"]) a[(__bridge id)kSecAttrAccessGroup] = m[@"__group"];
-            OSStatus ar = SecItemAdd((__bridge CFDictionaryRef)a, NULL);
-            if (ar != errSecSuccess && m[@"__group"]) {        // nhóm bị từ chối -> thử không kèm nhóm
-                [a removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
-                SecItemAdd((__bridge CFDictionaryRef)a, NULL);
+        if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) != errSecSuccess || !res) continue;
+        NSArray *items = (__bridge_transfer NSArray *)res;
+        for (NSDictionary *it in items) {
+            NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            for (id k in FBQKCKeepKeys()) if (it[k]) d[k] = it[k];
+            BOOL legacy = NO;   // bỏ mục cũ do bản trước gắn tiền tố "fbq."
+            for (id k in @[(__bridge id)kSecAttrService, (__bridge id)kSecAttrServer, (__bridge id)kSecAttrAccount]) {
+                id v = d[k];
+                if ([v isKindOfClass:NSString.class] && [(NSString *)v hasPrefix:@"fbq."]) legacy = YES;
             }
+            if (legacy) continue;
+            d[@"fbq_class"] = cls;
+            [out addObject:d];
         }
     }
-    return YES;
+    return out;
 }
 
-#pragma mark Cookie của app (NSHTTPCookieStorage): lưu/khôi phục theo profile
-
-static NSString *FBQCookieFile(NSString *profile) {
-    NSString *dir = [[gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"] stringByAppendingPathComponent:profile];
-    FBQMkdir(dir);
-    return [dir stringByAppendingPathComponent:@"cookies.data"];
-}
-// Lưu cookie của profile `from`, xoá sạch, nạp cookie của profile `to`.
-// Trả NO (và không xoá gì) nếu không lưu được.
-static BOOL FBQCookieSwap(NSString *from, NSString *to) {
-    NSHTTPCookieStorage *cs = NSHTTPCookieStorage.sharedHTTPCookieStorage;
-    NSMutableArray *props = [NSMutableArray array];
-    for (NSHTTPCookie *c in [cs.cookies copy]) {
-        NSDictionary *p = c.properties;
-        if (p) [props addObject:p];
-    }
-    NSData *blob = [NSKeyedArchiver archivedDataWithRootObject:props requiringSecureCoding:NO error:nil];
-    if (!blob || ![blob writeToFile:FBQCookieFile(from)
-                            options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication)
-                              error:nil]) return NO;
-    for (NSHTTPCookie *c in [cs.cookies copy]) [cs deleteCookie:c];
-
-    NSData *d = [NSData dataWithContentsOfFile:FBQCookieFile(to)];
-    if (d) {
-        NSSet *types = [NSSet setWithObjects:NSArray.class, NSDictionary.class, NSString.class,
-                        NSDate.class, NSNumber.class, NSURL.class, nil];
-        id saved = [NSKeyedUnarchiver unarchivedObjectOfClasses:types fromData:d error:nil];
-        for (NSDictionary *p in ([saved isKindOfClass:NSArray.class] ? saved : @[])) {
-            NSHTTPCookie *c = [NSHTTPCookie cookieWithProperties:p];
-            if (c) [cs setCookie:c];
+static void FBQKCDelete(NSArray *items) {
+    for (NSDictionary *it in items) {
+        NSMutableDictionary *q = [NSMutableDictionary dictionary];
+        for (id k in it) {
+            if ([k isEqual:@"fbq_class"] || [k isEqual:(__bridge id)kSecValueData]) continue;
+            q[k] = it[k];
         }
+        q[(__bridge id)kSecClass] = it[@"fbq_class"];
+        SecItemDelete((__bridge CFDictionaryRef)q);
     }
-    return YES;
+}
+
+static void FBQKCImport(NSArray *items) {
+    for (NSDictionary *it in items) {
+        NSMutableDictionary *d = [it mutableCopy];
+        id cls = d[@"fbq_class"];
+        [d removeObjectForKey:@"fbq_class"];
+        if (!cls) continue;
+        d[(__bridge id)kSecClass] = cls;
+        SecItemAdd((__bridge CFDictionaryRef)d, NULL);
+    }
+}
+
+static BOOL FBQKCSave(NSString *name, NSArray *items) {
+    FBQMkdir([gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"]);
+    NSData *d = [NSPropertyListSerialization dataWithPropertyList:items
+                                                           format:NSPropertyListBinaryFormat_v1_0
+                                                          options:0 error:nil];
+    if (!d) return NO;
+    return [d writeToFile:FBQKCPath(name) options:NSDataWritingAtomic error:nil];
+}
+
+static NSArray *FBQKCLoad(NSString *name) {
+    NSData *d = [NSData dataWithContentsOfFile:FBQKCPath(name)];
+    id p = d ? [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListImmutable format:NULL error:nil] : nil;
+    return [p isKindOfClass:NSArray.class] ? p : @[];
+}
+
+// Đảm bảo keychain khớp với profile đang dùng (chạy ngay lúc app khởi động)
+static void FBQSyncKeychain(void) {
+    NSMutableDictionary *st = FBQLoadState();
+    NSString *owner = st[@"kcOwner"] ?: @"default";
+    NSString *want = FBQCurrentProfile();
+    if ([owner isEqualToString:want]) return;
+
+    NSArray *items = FBQKCExport();
+    if (!FBQKCSave(owner, items)) {          // lưu thất bại -> không xoá gì, giữ nguyên profile cũ
+        gFBQProfile = owner;
+        st[@"current"] = owner;
+        FBQSaveState(st);
+        return;
+    }
+    FBQKCDelete(items);
+    FBQKCImport(FBQKCLoad(want));
+    st[@"kcOwner"] = want;
+    FBQSaveState(st);
 }
 
 #pragma mark Hook hàm C (không cần link Substrate)
@@ -420,26 +417,28 @@ __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
         gFBQRealHome = NSHomeDirectory();   // gọi trước khi hook
         NSString *cur = FBQSanitizeProfileName(FBQLoadState()[@"current"]);
         gFBQProfile = cur.length ? cur : @"default";
-        if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không can thiệp
 
-        // Chống crash lặp: nếu lần mở trước chưa "ổn định" (flag còn sót) -> tự quay về default
-        NSFileManager *fm = NSFileManager.defaultManager;
-        NSString *flag = [gFBQRealHome stringByAppendingPathComponent:@"Library/fbq_boot.flag"];
-        NSInteger tries = [[NSString stringWithContentsOfFile:flag encoding:NSUTF8StringEncoding error:nil] integerValue];
-        if (tries >= 2) {   // lỗi 2 lần liên tiếp mới quay về default
-            [fm removeItemAtPath:flag error:nil];
-            NSMutableDictionary *st = FBQLoadState();
-            st[@"current"] = @"default";
-            st[@"crashRevert"] = @YES;
-            FBQSaveState(st);
-            gFBQProfile = @"default";
-            return;
+        if (![gFBQProfile isEqualToString:@"default"]) {
+            // Chống crash lặp: nếu lần mở trước chưa "ổn định" (flag còn sót) -> tự quay về default
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *flag = [gFBQRealHome stringByAppendingPathComponent:@"Library/fbq_boot.flag"];
+            if ([fm fileExistsAtPath:flag]) {
+                [fm removeItemAtPath:flag error:nil];
+                NSMutableDictionary *st = FBQLoadState();
+                st[@"current"] = @"default";
+                st[@"crashRevert"] = @YES;
+                FBQSaveState(st);
+                gFBQProfile = @"default";
+            } else {
+                [@"1" writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [[NSFileManager defaultManager] removeItemAtPath:flag error:nil];
+                });
+            }
         }
-        [[NSString stringWithFormat:@"%ld", (long)tries + 1] writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        void (^clearFlag)(void) = ^{ [[NSFileManager defaultManager] removeItemAtPath:flag error:nil]; };
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), clearFlag);
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillResignActiveNotification
-            object:nil queue:nil usingBlock:^(NSNotification *n) { clearFlag(); }];
+
+        FBQSyncKeychain();   // keychain luôn khớp với profile đang dùng (kể cả khi vừa tự quay về default)
+        if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không hook gì thêm
 
         NSString *root = [gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"];
         gFBQProfileHome = [root stringByAppendingPathComponent:gFBQProfile];
@@ -1510,22 +1509,10 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)doSwitch:(NSString *)p {
-    NSString *s = FBQSanitizeProfileName(p);
-    if (!s) { [self toast:@"Tên profile không hợp lệ"]; return; }
-    NSString *cur = FBQCurrentProfile();
-    [self toast:@"Đang lưu đăng nhập…"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (!FBQCookieSwap(cur, s)) { [self toast:@"Không lưu được cookie, đã huỷ đổi"]; return; }
-        if (!FBQKCSwap(cur, s)) {
-            FBQCookieSwap(s, cur);   // hoàn tác cookie
-            [self toast:@"Không lưu được Keychain, đã huỷ đổi"];
-            return;
-        }
-        NSString *err = nil;
-        if (!FBQSwitchProfile(s, &err)) { [self toast:err ?: @"Lỗi chuyển profile"]; return; }
-        // chờ hệ thống ghi cookie xuống đĩa rồi mới thoát
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
-    });
+    NSString *err = nil;
+    if (!FBQSwitchProfile(p, &err)) { [self toast:err ?: @"Lỗi chuyển profile"]; return; }
+    [self toast:@"Đã chuyển. Đang thoát…"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
 }
 
 - (void)promptNewProfile {
