@@ -13,6 +13,12 @@
 #include <mach-o/nlist.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#include <unistd.h>
+#include <stdlib.h>
+
+#ifndef P_TRACED
+#define P_TRACED 0x00000800   // SDK iOS thường thiếu sys/proc.h
+#endif
 
 #pragma mark - Profile (tách dữ liệu thật: thư mục app, UserDefaults, Keychain, WebKit)
 // Profile "default" = dữ liệu gốc của app (không hook gì).
@@ -1413,6 +1419,22 @@ static void FBQPromptLicense(UIButton *anchor, void (^onSuccess)(void)) {
 
 static BOOL FBQLicenseGate(void) { return FBQLicenseValidCached(); }
 
+#pragma mark - Controller (khai báo sớm)
+
+@interface FBQController : NSObject
+@property (nonatomic) BOOL running, likeMode, speedTouched, batchFriendRunning, batchGroupRunning;
+@property (nonatomic) NSUInteger generation;
+@property (nonatomic) NSInteger batchFriendRemaining, batchFriendScrollTries;
+@property (nonatomic) NSInteger batchGroupRemaining, batchGroupScrollTries;
+@property (nonatomic) CFTimeInterval lastScroll;
+@property (nonatomic, strong) NSMutableSet<NSString *> *triedFriendKeys;
+@property (nonatomic, strong) NSMutableSet<NSString *> *triedGroupKeys;
+@property (nonatomic, strong) UIButton *button, *friendButton, *groupButton;
++ (instancetype)shared;
+- (void)install;
+- (void)toast:(NSString *)text;
+@end
+
 static void FBQLicenseStartBackgroundRecheck(FBQController *owner) {
     [NSTimer scheduledTimerWithTimeInterval:FBQ_LICENSE_RECHECK_SEC repeats:YES block:^(NSTimer *t) {
         NSString *key = FBQLicenseKey();
@@ -1451,18 +1473,7 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
 
 #pragma mark - Controller
 
-@interface FBQController : NSObject
-@property (nonatomic) BOOL running, likeMode, speedTouched, batchFriendRunning, batchGroupRunning;
-@property (nonatomic) NSUInteger generation;
-@property (nonatomic) NSInteger batchFriendRemaining, batchFriendScrollTries;
-@property (nonatomic) NSInteger batchGroupRemaining, batchGroupScrollTries;
-@property (nonatomic) CFTimeInterval lastScroll;
-@property (nonatomic, strong) NSMutableSet<NSString *> *triedFriendKeys;
-@property (nonatomic, strong) NSMutableSet<NSString *> *triedGroupKeys;
-@property (nonatomic, strong) UIButton *button, *friendButton, *groupButton;
-+ (instancetype)shared;
-- (void)install;
-@end
+
 
 @implementation FBQController
 
