@@ -1194,7 +1194,7 @@ static BOOL IsAddFriendLabel(NSString *label) {
     NSString *l = Norm(label); if (!l.length) return NO;
     for (NSString *bad in @[@"hủy", @"huỷ", @"cancel", @"đã gửi", @"sent", @"gỡ", @"remove"])
         if ([l containsString:Norm(bad)]) return NO;
-    for (NSString *ok in @[@"thêm bạn bè", @"add friend", @"kết bạn"])
+    for (NSString *ok in @[@"thêm bạn bè", @"add friend", @"kết bạn", @"gửi lời mời kết bạn", @"send friend request"])
         if ([l hasPrefix:Norm(ok)]) return YES;
     return NO;
 }
@@ -1446,6 +1446,9 @@ static NSMutableSet<NSString *> *gFBQLikedKeys = nil;
 static NSMutableSet<NSString *> *gFBQCommentedKeys = nil;
 static NSMutableSet<NSString *> *gFBQAddedHomeUIDs = nil;
 static NSString *gFBQPendingKey = nil;
+static BOOL gFBQPymkBurst = NO;                         // đang bấm liên tiếp các thẻ gợi ý
+static __weak UIScrollView *gFBQPymkCarousel = nil;     // băng gợi ý (vuốt ngang) gần nhất
+static NSInteger gFBQPymkSwipes = 0;
 static NSInteger gFBQCommentSessionCount = 0;
 static NSInteger gFBQHomeAddSessionCount = 0;
 
@@ -1462,6 +1465,9 @@ static void FBQUnifiedReset(void) {
     gUnifiedState = FBUnifiedStateIdle;
     gSendTapIssued = NO;
     gFBQPendingKey = nil;
+    gFBQPymkBurst = NO;
+    gFBQPymkCarousel = nil;
+    gFBQPymkSwipes = 0;
     FBQResetCommentCounters();
 }
 
@@ -1561,8 +1567,33 @@ static NSString *FBQBuildPostKey(UIView *cell) {
             m.accessibilityLabel ?: @""];
 }
 
+static UIView *FBQAncestorWithID(UIView *v, NSString *ident, int maxUp) {
+    UIView *c = v;
+    for (int i = 0; c && i <= maxUp; i++, c = c.superview)
+        if ([c.accessibilityIdentifier isEqualToString:ident]) return c;
+    return nil;
+}
+
+static UIView *FBQAncestorWithIDPrefix(UIView *v, NSString *prefix, int maxUp) {
+    UIView *c = v;
+    for (int i = 0; c && i <= maxUp; i++, c = c.superview)
+        if ([c.accessibilityIdentifier hasPrefix:prefix]) return c;
+    return nil;
+}
+
+static NSInteger FBQMutualInContainer(UIView *container) {
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSHashTable *visited = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    CollectStringsDeep(container, texts, visited, 0);
+    NSInteger best = 0;
+    for (NSString *t in texts) best = MAX(best, ExtractMutualFromString(t));
+    return best;
+}
+
 // Từ tiêu đề bài (cell-header-title) leo lên view bao cả bài viết.
 static UIView *FBQPostCellForHeader(UIView *header, UIWindow *win) {
+    UIView *unit = FBQAncestorWithID(header, @"feed-unit", 24);   // bài viết thật trên feed
+    if (unit) return unit;
     UIView *cur = header.superview, *best = header.superview;
     for (int i = 0; cur && cur != win && i < 16; i++, cur = cur.superview) {
         CGRect r = [cur convertRect:cur.bounds toView:win];
@@ -1614,30 +1645,82 @@ static UIView *FBQFindSendCommentButton(UIView *root) {
     return nil;
 }
 
-static UIResponder *FBQFindFirstResponder(UIView *v) {
-    if (v.isFirstResponder) return v;
-    for (UIView *s in v.subviews) {
-        UIResponder *r = FBQFindFirstResponder(s);
-        if (r) return r;
+// Lấy first responder thật của app (không phụ thuộc cây view / window nào)
+@interface UIResponder (FBQFirst)
+- (void)fbq_grabFirst:(id)sender;
+@end
+static __weak UIResponder *gFBQFirstResponder = nil;
+@implementation UIResponder (FBQFirst)
+- (void)fbq_grabFirst:(id)sender { gFBQFirstResponder = self; }
+@end
+
+static UIResponder *FBQCurrentFirstResponder(void) {
+    gFBQFirstResponder = nil;
+    [UIApplication.sharedApplication sendAction:@selector(fbq_grabFirst:) to:nil from:nil forEvent:nil];
+    return gFBQFirstResponder;
+}
+
+// Mọi window của app (trên cùng trước), bỏ window bàn phím
+static NSArray<UIWindow *> *FBQAllWindows(void) {
+    NSMutableArray<UIWindow *> *a = [NSMutableArray array];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            NSString *cn = NSStringFromClass(w.class);
+            if ([cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"]) continue;
+            [a addObject:w];
+        }
+    }
+    return [[a reverseObjectEnumerator] allObjects];
+}
+
+static UIView *FBQFindViewByIDAnyWindow(NSString *ident) {
+    for (UIWindow *w in FBQAllWindows()) {
+        UIView *v = FBQFindViewByID(w, ident);
+        if (v) return v;
     }
     return nil;
 }
 
-static void FBQTypeCommentText(NSString *text, void (^completion)(BOOL ok)) {
-    UIWindow *win = HostWindow();
-    UIResponder *fr = win ? FBQFindFirstResponder(win) : nil;
-    if (!fr) {
-        UIView *area = FBQFindViewByID(win, @"comment-composer-text-area");
-        if (area) FBQActivateView(area);
-        fr = win ? FBQFindFirstResponder(win) : nil;
+static UIView *FBQFindSendButtonAnyWindow(void) {
+    for (UIWindow *w in FBQAllWindows()) {
+        UIView *v = FBQFindSendCommentButton(w);
+        if (v) return v;
     }
+    return nil;
+}
+
+// Bấm vào ô bình luận và ép view nhập liệu bên trong thành first responder
+static BOOL FBQFocusComposer(void) {
+    UIView *area = FBQFindViewByIDAnyWindow(@"comment-composer-text-area");
+    if (!area) return NO;
+    FBQActivateView(area);
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(area, all);
+    for (UIView *v in all) {
+        BOOL input = [v isKindOfClass:UITextView.class] || [v isKindOfClass:UITextField.class] ||
+                     [v conformsToProtocol:@protocol(UIKeyInput)];
+        if (input && v.canBecomeFirstResponder && [v becomeFirstResponder]) break;
+    }
+    return YES;
+}
+
+static NSString *gFBQTypeInfo = @"";
+
+static void FBQTypeCommentText(NSString *text, void (^completion)(BOOL ok)) {
+    UIResponder *fr = FBQCurrentFirstResponder();
+    if (!fr) {
+        FBQFocusComposer();
+        fr = FBQCurrentFirstResponder();
+    }
+    gFBQTypeInfo = fr ? NSStringFromClass(fr.class) : @"không có ô nhập đang focus";
     if ([fr conformsToProtocol:@protocol(UIKeyInput)]) {
         id<UIKeyInput> ki = (id<UIKeyInput>)fr;
         [ki insertText:text];
         if (completion) completion(YES);
         return;
     }
-    if (text.length) {
+    if (fr && text.length) {
         UIPasteboard.generalPasteboard.string = text;
         if ([fr respondsToSelector:@selector(paste:)]) {
             ((void (*)(id, SEL, id))objc_msgSend)(fr, @selector(paste:), nil);
@@ -1926,7 +2009,7 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     [self addToggle:@"Nút kết bạn nổi (👤+)" key:@"fbq.friendBtn" to:a];
     [self addToggle:@"Nút tham gia nhóm nổi (👥+)" key:@"fbq.groupBtn" to:a];
     [self addToggle:@"Tự bình luận (bài ≥500 tim, ≥30 bình luận)" key:@"fbq.autoComment" to:a];
-    [self addToggle:@"Tự kết bạn gợi ý (tab Bạn bè)" key:@"fbq.homePYMK" to:a];
+    [self addToggle:@"Tự kết bạn gợi ý (Trang chủ / tab Bạn bè)" key:@"fbq.homePYMK" to:a];
     [a addAction:[UIAlertAction actionWithTitle:@"Nội dung bình luận…"
                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showCommentTexts]; }]];
     [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Profile: %@ (đổi)…", FBQCurrentProfile()]
@@ -2127,7 +2210,8 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     BOOL reels = [Defs() boolForKey:@"fbq.reelsWait"] && sv.isPagingEnabled;
     // Đang bình luận dở (mở composer/gõ/gửi) -> nhịp 1s để máy trạng thái chạy kịp
     BOOL busy = FBQUnifiedActive() && gUnifiedState != FBUnifiedStateIdle && gUnifiedState != FBUnifiedStateScanning;
-    NSTimeInterval d = busy ? 1.0 : (reels ? 0.4 : CfgMin() + (CfgMax() - CfgMin()) * Rand01());
+    NSTimeInterval d = gFBQPymkBurst ? (1.3 + Rand01() * 0.9)
+                     : (busy ? 1.0 : (reels ? 0.4 : CfgMin() + (CfgMax() - CfgMin()) * Rand01()));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!self.running || gen != self.generation) return;
         if (FBQUnifiedActive()) {
@@ -2543,39 +2627,93 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
 
 - (BOOL)tryHomePYMK:(UIWindow *)win {
     if (gFBQHomeAddSessionCount >= kFBQMaxHomeAddsPerSession || FriendsToday() >= CfgFriendLimit()) return NO;
-    NSMutableArray<UIView *> *cells = [NSMutableArray array];
-    FBQCollectViewsWithIDPrefix(win, @"friends-home-pymk-", cells);
-    if (!cells.count) return NO;
 
+    // Quét theo nhãn nút như "Kết bạn hàng loạt" (không phụ thuộc ID của ô gợi ý)
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    CollectViews(win, all);
     CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(100, 0, 60, 0));
-    for (UIView *cell in cells) {
-        NSString *uid = cell.accessibilityIdentifier ?: @"";
-        if ([gFBQAddedHomeUIDs containsObject:uid]) continue;
-        NSMutableArray<UIView *> *inner = [NSMutableArray array];
-        CollectViews(cell, inner);
-        for (UIView *v in inner) {
-            if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
-            if (!IsAddFriendLabel(v.accessibilityLabel)) continue;
-            CGRect r = [v convertRect:v.bounds toView:win];
-            if (!CGRectContainsPoint(zone, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) continue;
+    NSMutableArray<NSDictionary *> *cands = [NSMutableArray array];
 
-            [gFBQAddedHomeUIDs addObject:uid];
-            NSInteger mutual = MutualCountForAddButton(v, win);
-            NSString *before = v.accessibilityLabel ?: @"";
-            FBQActivateView(v);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                BOOL changed = v.window == nil || v.hidden ||
-                               ![before isEqualToString:(v.accessibilityLabel ?: @"")];
-                if (!changed) return;
-                BumpFriends();
-                gFBQHomeAddSessionCount++;
-                [self toast:[NSString stringWithFormat:@"Đã gửi kết bạn (%ld bạn chung) • %ld/%ld",
-                             (long)mutual, (long)FriendsToday(), (long)CfgFriendLimit()]];
-            });
-            return YES;
+    for (UIView *v in all) {
+        if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
+        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
+        if (!IsAddFriendLabel(v.accessibilityLabel)) continue;
+        // nhãn con "Thêm bạn bè" nằm trong nút chính friending-text-button-add: bỏ, dùng nút chính
+        if (![v.accessibilityIdentifier isEqualToString:@"friending-text-button-add"] &&
+            FBQAncestorWithID(v.superview, @"friending-text-button-add", 4)) continue;
+        CGRect r = [v convertRect:v.bounds toView:win];
+        CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+        if (!CGRectContainsPoint(zone, c)) continue;
+
+        UIView *person = FBQAncestorWithIDPrefix(v, @"pymk-feed-unit-person-", 10);
+        NSString *key = person.accessibilityIdentifier.length ? person.accessibilityIdentifier
+                                                              : [self candidateKeyForButton:v win:win];
+        if ([gFBQAddedHomeUIDs containsObject:key]) continue;
+        NSInteger mutual = person ? FBQMutualInContainer(person) : MutualCountForAddButton(v, win);
+        [cands addObject:@{ @"view": v, @"key": key, @"mutual": @(mutual), @"y": @(c.y) }];
+    }
+    if (!cands.count) {
+        // Hết thẻ đang hiện: vuốt băng gợi ý sang ngang để lấy thêm
+        UIScrollView *car = gFBQPymkCarousel;
+        if (car && car.window && gFBQPymkSwipes < 8 && !car.isTracking && !car.isDragging && !car.isDecelerating) {
+            CGFloat maxX = car.contentSize.width + car.adjustedContentInset.right - car.bounds.size.width;
+            if (car.contentOffset.x < maxX - 2) {
+                gFBQPymkSwipes++;
+                CGFloat nx = MIN(maxX, car.contentOffset.x + car.bounds.size.width * 0.8);
+                [UIView animateWithDuration:0.45 animations:^{
+                    car.contentOffset = CGPointMake(nx, car.contentOffset.y);
+                }];
+                return YES;
+            }
+        }
+        gFBQPymkCarousel = nil;
+        gFBQPymkSwipes = 0;
+        return NO;
+    }
+
+    [cands sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+        NSInteger mx = [x[@"mutual"] integerValue], my = [y[@"mutual"] integerValue];
+        if (mx != my) return (mx > my) ? NSOrderedAscending : NSOrderedDescending;
+        return [x[@"y"] compare:y[@"y"]];
+    }];
+
+    NSDictionary *pick = cands.firstObject;
+    UIView *v = pick[@"view"];
+    NSInteger mutual = [pick[@"mutual"] integerValue];
+    [gFBQAddedHomeUIDs addObject:pick[@"key"]];
+
+    // nhớ băng gợi ý (UIScrollView ngang chứa nút) để vuốt tiếp
+    UIView *carView = FBQAncestorWithID(v, @"pymk-feed-unit-people", 14);   // FBHScrollComponentCollectionView
+    if ([carView isKindOfClass:UIScrollView.class]) {
+        gFBQPymkCarousel = (UIScrollView *)carView;
+        gFBQPymkSwipes = 0;
+    } else {
+        UIView *up = v.superview;
+        for (int i = 0; up && up != win && i < 14; i++, up = up.superview) {
+            if (![up isKindOfClass:UIScrollView.class]) continue;
+            UIScrollView *sv = (UIScrollView *)up;
+            if (sv.contentSize.width > sv.bounds.size.width * 1.2 && sv.bounds.size.height < win.bounds.size.height * 0.7) {
+                gFBQPymkCarousel = sv;
+                gFBQPymkSwipes = 0;
+                break;
+            }
         }
     }
-    return NO;
+
+    NSString *before = v.accessibilityLabel ?: @"";
+    BOOL ok = [v accessibilityActivate];
+    if (!ok && [v isKindOfClass:UIControl.class]) [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+    if (!ok && ![v isKindOfClass:UIControl.class]) FBQActivateView(v);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL changed = v.window == nil || v.hidden || ![before isEqualToString:(v.accessibilityLabel ?: @"")];
+        if (!changed) { [self toast:@"Đã bấm Kết bạn nhưng chưa đổi trạng thái"]; return; }
+        BumpFriends();
+        gFBQHomeAddSessionCount++;
+        [self toast:[NSString stringWithFormat:@"Đã gửi kết bạn (%ld bạn chung) • %ld/%ld",
+                     (long)mutual, (long)FriendsToday(), (long)CfgFriendLimit()]];
+    });
+    return YES;
 }
 
 - (BOOL)tryOpenCommentOnVisiblePost:(UIWindow *)win {
@@ -2622,9 +2760,8 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
             return;
 
         case FBUnifiedStateWaitingComposer: {
-            UIView *area = FBQFindViewByID(win, @"comment-composer-text-area");
-            if (area) {
-                FBQActivateView(area);
+            if (FBQFocusComposer()) {
+                gComposerWaitTicks = 0;
                 gUnifiedState = FBUnifiedStateTypingComment;
             } else if (++gComposerWaitTicks > kFBQMaxComposerWaitTicks) {
                 [self toast:@"Không mở được ô bình luận"];
@@ -2643,14 +2780,14 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
                 gSendRetryTicks = 0;
                 gUnifiedState = FBUnifiedStateSendingComment;
             } else if (++gComposerWaitTicks > kFBQMaxComposerWaitTicks) {
-                [self toast:@"Không gõ được bình luận"];
+                [self toast:[NSString stringWithFormat:@"Không gõ được bình luận (%@)", gFBQTypeInfo]];
                 [self unifiedAbort:win];
             }
             return;
         }
 
         case FBUnifiedStateSendingComment: {
-            UIView *btn = FBQFindSendCommentButton(win);
+            UIView *btn = FBQFindSendButtonAnyWindow();
             if (!gSendTapIssued) {
                 if (btn) {
                     FBQActivateView(btn);
@@ -2681,9 +2818,9 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
 
     gUnifiedState = FBUnifiedStateScanning;
 
-    if ([Defs() boolForKey:@"fbq.homePYMK"] && [self tryHomePYMK:win]) {
-        gUnifiedState = FBUnifiedStateCooldown;
-        return;
+    if ([Defs() boolForKey:@"fbq.homePYMK"]) {
+        if ([self tryHomePYMK:win]) { gFBQPymkBurst = YES; return; }
+        gFBQPymkBurst = NO;
     }
     if ([Defs() boolForKey:@"fbq.autoComment"] && [self tryOpenCommentOnVisiblePost:win]) {
         FBQResetCommentCounters();
