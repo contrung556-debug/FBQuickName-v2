@@ -1310,7 +1310,7 @@ static BOOL FBQActivateView(UIView *v) {
 
 #pragma mark - License (gọi API Vercel bạn tự host, xem /api/license trong backend)
 
-#define FBQ_LICENSE_ENDPOINT @"https://TEN-DU-AN-CUA-BAN.vercel.app/api/license"
+#define FBQ_LICENSE_ENDPOINT @"https://nkfb.vercel.app/api/license"
 #define FBQ_LICENSE_RECHECK_SEC (2 * 3600.0)   // kiểm tra ngầm lại mỗi 2 giờ trong lúc app đang mở
 
 static NSString *FBQLicenseKey(void) { return [Defs() stringForKey:@"fbq.license.key"]; }
