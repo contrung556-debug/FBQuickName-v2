@@ -1449,6 +1449,9 @@ static NSString *gFBQPendingKey = nil;
 static BOOL gFBQPymkBurst = NO;                         // đang bấm liên tiếp các thẻ gợi ý
 static __weak UIScrollView *gFBQPymkCarousel = nil;     // băng gợi ý (vuốt ngang) gần nhất
 static NSInteger gFBQPymkSwipes = 0;
+static BOOL gFBQPymkTapPending = NO;                    // đang thử bấm một thẻ
+static int gFBQPymkStartStrategy = 0;                   // cách bấm đã thành công lần trước
+static NSInteger gFBQPymkFails = 0;                     // số thẻ liên tiếp bấm không ăn
 static NSInteger gFBQCommentSessionCount = 0;
 static NSInteger gFBQHomeAddSessionCount = 0;
 
@@ -1468,6 +1471,8 @@ static void FBQUnifiedReset(void) {
     gFBQPymkBurst = NO;
     gFBQPymkCarousel = nil;
     gFBQPymkSwipes = 0;
+    gFBQPymkTapPending = NO;
+    gFBQPymkFails = 0;
     FBQResetCommentCounters();
 }
 
@@ -1588,6 +1593,50 @@ static NSInteger FBQMutualInContainer(UIView *container) {
     NSInteger best = 0;
     for (NSString *t in texts) best = MAX(best, ExtractMutualFromString(t));
     return best;
+}
+
+static BOOL FBQPymkStateChanged(UIView *v, NSString *before) {
+    return v.window == nil || v.hidden || v.alpha < 0.05 ||
+           ![before isEqualToString:(v.accessibilityLabel ?: @"")];
+}
+
+// Các cách bấm, từ nhẹ đến mạnh. Nút của Facebook (CK component) không phải lúc nào cũng nhận cách đầu.
+static void FBQPymkFireStrategy(UIView *v, UIWindow *win, int st) {
+    switch (st) {
+        case 0:
+            [v accessibilityActivate];
+            break;
+        case 1:
+            if ([v isKindOfClass:UIControl.class])
+                [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+            break;
+        case 2: {   // gọi thẳng target-action của nút và các view cha là UIControl
+            UIView *c = v;
+            for (int i = 0; c && i < 5; i++, c = c.superview) {
+                if (![c isKindOfClass:UIControl.class]) continue;
+                UIControl *ctl = (UIControl *)c;
+                for (id t in ctl.allTargets.allObjects) {
+                    if ([t isKindOfClass:NSNull.class]) continue;
+                    for (NSString *an in ([ctl actionsForTarget:t forControlEvent:UIControlEventTouchUpInside] ?: @[])) {
+                        SEL sel = NSSelectorFromString(an);
+                        if ([t respondsToSelector:sel]) ((void (*)(id, SEL, id))objc_msgSend)(t, sel, ctl);
+                    }
+                }
+            }
+            break;
+        }
+        case 3: {   // view nằm đúng điểm giữa nút (hit-test), thử activate nó và các view cha
+            CGRect r = [v convertRect:v.bounds toView:win];
+            UIView *c = [win hitTest:CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)) withEvent:nil];
+            for (int i = 0; c && i < 6; i++, c = c.superview) {
+                if ([c accessibilityActivate]) break;
+            }
+            break;
+        }
+        default:    // gesture recognizer (tap) của view và view cha
+            FBQActivateView(v);
+            break;
+    }
 }
 
 // Từ tiêu đề bài (cell-header-title) leo lên view bao cả bài viết.
@@ -2625,8 +2674,49 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     gUnifiedState = FBUnifiedStateCooldown;
 }
 
+- (void)pymkTap:(UIView *)v win:(UIWindow *)win before:(NSString *)before mutual:(NSInteger)mutual
+       strategy:(int)st first:(int)first {
+    if (st > 4) st = 0;                                   // quay vòng nếu bắt đầu từ cách giữa chừng
+    FBQPymkFireStrategy(v, win, st);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (FBQPymkStateChanged(v, before)) {
+            gFBQPymkTapPending = NO;
+            gFBQPymkStartStrategy = st;
+            gFBQPymkFails = 0;
+            BumpFriends();
+            gFBQHomeAddSessionCount++;
+            [self toast:[NSString stringWithFormat:@"Đã gửi kết bạn (%ld bạn chung) • %ld/%ld • cách %d",
+                         (long)mutual, (long)FriendsToday(), (long)CfgFriendLimit(), st]];
+            return;
+        }
+        int next = (st + 1) % 5;
+        if (next == first) {                              // đã thử đủ 5 cách
+            gFBQPymkTapPending = NO;
+            gFBQPymkFails++;
+            if (gFBQPymkFails >= 3) {
+                gFBQHomeAddSessionCount = kFBQMaxHomeAddsPerSession;
+                [self toast:@"Dừng tự kết bạn: bấm nút không có tác dụng (gửi mình dump màn hình này)"];
+            } else {
+                [self toast:@"Bấm Kết bạn không có phản hồi, bỏ qua người này"];
+            }
+            return;
+        }
+        [self pymkTap:v win:win before:before mutual:mutual strategy:next first:first];
+    });
+}
+
 - (BOOL)tryHomePYMK:(UIWindow *)win {
-    if (gFBQHomeAddSessionCount >= kFBQMaxHomeAddsPerSession || FriendsToday() >= CfgFriendLimit()) return NO;
+    if (gFBQPymkTapPending) return YES;     // đang chờ kết quả một lần bấm
+    if (gFBQHomeAddSessionCount >= kFBQMaxHomeAddsPerSession) return NO;
+    if (FriendsToday() >= CfgFriendLimit()) {
+        static CFAbsoluteTime lastWarn = 0;
+        if (CFAbsoluteTimeGetCurrent() - lastWarn > 60) {
+            lastWarn = CFAbsoluteTimeGetCurrent();
+            [self toast:[NSString stringWithFormat:@"Đã đủ giới hạn kết bạn hôm nay (%ld/%ld)",
+                         (long)FriendsToday(), (long)CfgFriendLimit()]];
+        }
+        return NO;
+    }
 
     // Quét theo nhãn nút như "Kết bạn hàng loạt" (không phụ thuộc ID của ô gợi ý)
     NSMutableArray<UIView *> *all = [NSMutableArray array];
@@ -2701,18 +2791,8 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     }
 
     NSString *before = v.accessibilityLabel ?: @"";
-    BOOL ok = [v accessibilityActivate];
-    if (!ok && [v isKindOfClass:UIControl.class]) [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
-    if (!ok && ![v isKindOfClass:UIControl.class]) FBQActivateView(v);
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        BOOL changed = v.window == nil || v.hidden || ![before isEqualToString:(v.accessibilityLabel ?: @"")];
-        if (!changed) { [self toast:@"Đã bấm Kết bạn nhưng chưa đổi trạng thái"]; return; }
-        BumpFriends();
-        gFBQHomeAddSessionCount++;
-        [self toast:[NSString stringWithFormat:@"Đã gửi kết bạn (%ld bạn chung) • %ld/%ld",
-                     (long)mutual, (long)FriendsToday(), (long)CfgFriendLimit()]];
-    });
+    gFBQPymkTapPending = YES;
+    [self pymkTap:v win:win before:before mutual:mutual strategy:gFBQPymkStartStrategy first:gFBQPymkStartStrategy];
     return YES;
 }
 
