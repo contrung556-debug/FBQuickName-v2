@@ -11,6 +11,8 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <sys/sysctl.h>
+#include <sys/types.h>
 
 #pragma mark - Profile (tách dữ liệu thật: thư mục app, UserDefaults, Keychain, WebKit)
 // Profile "default" = dữ liệu gốc của app (không hook gì).
@@ -129,8 +131,6 @@ static NSArray<NSString *> *new_NSSearchPath(NSSearchPathDirectory d, NSSearchPa
 }
 
 #pragma mark Keychain (sao lưu / khôi phục theo profile)
-// Keychain chỉ chứa dữ liệu của profile đang dùng. Khi đổi profile, lần mở app sau sẽ:
-// lưu keychain của profile cũ ra file -> xoá -> nạp keychain của profile mới.
 
 static NSArray *FBQKCClasses(void) {
     return @[(__bridge id)kSecClassGenericPassword, (__bridge id)kSecClassInternetPassword];
@@ -162,7 +162,7 @@ static NSArray *FBQKCExport(void) {
         for (NSDictionary *it in items) {
             NSMutableDictionary *d = [NSMutableDictionary dictionary];
             for (id k in FBQKCKeepKeys()) if (it[k]) d[k] = it[k];
-            BOOL legacy = NO;   // bỏ mục cũ do bản trước gắn tiền tố "fbq."
+            BOOL legacy = NO;
             for (id k in @[(__bridge id)kSecAttrService, (__bridge id)kSecAttrServer, (__bridge id)kSecAttrAccount]) {
                 id v = d[k];
                 if ([v isKindOfClass:NSString.class] && [(NSString *)v hasPrefix:@"fbq."]) legacy = YES;
@@ -213,7 +213,6 @@ static NSArray *FBQKCLoad(NSString *name) {
     return [p isKindOfClass:NSArray.class] ? p : @[];
 }
 
-// Đảm bảo keychain khớp với profile đang dùng (chạy ngay lúc app khởi động)
 static void FBQSyncKeychain(void) {
     NSMutableDictionary *st = FBQLoadState();
     NSString *owner = st[@"kcOwner"] ?: @"default";
@@ -221,7 +220,7 @@ static void FBQSyncKeychain(void) {
     if ([owner isEqualToString:want]) return;
 
     NSArray *items = FBQKCExport();
-    if (!FBQKCSave(owner, items)) {          // lưu thất bại -> không xoá gì, giữ nguyên profile cũ
+    if (!FBQKCSave(owner, items)) {
         gFBQProfile = owner;
         st[@"current"] = owner;
         FBQSaveState(st);
@@ -234,7 +233,6 @@ static void FBQSyncKeychain(void) {
 }
 
 #pragma mark Hook hàm C (không cần link Substrate)
-// Dùng MSHookFunction nếu máy có (jailbreak), nếu không thì rebind kiểu fishhook (app đã inject dylib).
 
 struct FBQRebinding { const char *name; void *replacement; };
 static struct FBQRebinding gFBQRebs[16];
@@ -271,7 +269,7 @@ static void FBQRebindSection(struct section_64 *sec, intptr_t slide, struct nlis
 static void FBQRebindImage(const struct mach_header *mh, intptr_t slide) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
     Dl_info info;
-    if (!dladdr(mh, &info) || !info.dli_fname || !strstr(info.dli_fname, ".app/")) return; // chỉ binary/framework của app
+    if (!dladdr(mh, &info) || !info.dli_fname || !strstr(info.dli_fname, ".app/")) return;
     const struct mach_header_64 *h = (const struct mach_header_64 *)mh;
     struct segment_command_64 *linkedit = NULL;
     struct symtab_command *st = NULL;
@@ -329,16 +327,11 @@ static void FBQHookFunc(const char *name, void *repl, void **orig) {
     if (!sym) return;
     FBQMSHookFn ms = (FBQMSHookFn)dlsym(RTLD_DEFAULT, "MSHookFunction");
     if (ms) { ms(sym, repl, orig); return; }
-    *orig = sym;               // hàm gốc lấy từ dlsym (an toàn với lazy pointer chưa bind)
+    *orig = sym;
     FBQRebind(name, repl);
 }
 
 #pragma mark Sửa nhóm Keychain cho bản sideload
-// Facebook tự ghi token vào nhóm Keychain của bản chính hãng (vd T84QZS65DQ.platformFamily,
-// lấy từ entitlement keychain-access-groups lúc Apple build). Bản ký lại (ESign/AltStore...)
-// không có quyền với nhóm đó -> chính SecItemAdd của Facebook thất bại -> mất đăng nhập
-// NGAY CẢ KHI KHÔNG đổi profile. Cách sửa: dò nhóm thật mà bản ký lại được phép dùng,
-// rồi ép mọi lời gọi SecItem* (của Facebook lẫn của tweak) dùng đúng nhóm đó.
 
 static NSString *gFBQRealKCGroup;
 
@@ -387,16 +380,14 @@ static OSStatus fbq_new_SecItemDelete(CFDictionaryRef q) {
     return fbq_orig_SecItemDelete((__bridge CFDictionaryRef)FBQFixGroup(q));
 }
 
-// Gọi SỚM NHẤT có thể (trước FBQSyncKeychain và trước khi Facebook đụng Keychain lần đầu).
 static void FBQInstallKeychainFix(void) {
-    FBQResolveKCGroup();                       // phải dò nhóm TRƯỚC khi hook, tránh tự hook chính mình
-    if (!gFBQRealKCGroup.length) return;       // không dò được -> không can thiệp, tránh làm hỏng thêm
+    FBQResolveKCGroup();
+    if (!gFBQRealKCGroup.length) return;
     FBQHookFunc("SecItemAdd", (void *)fbq_new_SecItemAdd, (void **)&fbq_orig_SecItemAdd);
     FBQHookFunc("SecItemCopyMatching", (void *)fbq_new_SecItemCopyMatching, (void **)&fbq_orig_SecItemCopyMatching);
     FBQHookFunc("SecItemUpdate", (void *)fbq_new_SecItemUpdate, (void **)&fbq_orig_SecItemUpdate);
     FBQHookFunc("SecItemDelete", (void *)fbq_new_SecItemDelete, (void **)&fbq_orig_SecItemDelete);
 }
-
 
 #pragma mark Hook Objective-C
 
@@ -414,14 +405,12 @@ static void FBQHookClass(Class c, SEL sel, id (^make)(IMP orig)) {
 static void FBQInstallObjCHooks(void) {
     NSString *profile = gFBQProfile;
 
-    // UserDefaults riêng cho từng profile
     NSString *suite = [NSString stringWithFormat:@"%@.fbq.%@", NSBundle.mainBundle.bundleIdentifier ?: @"app", profile];
     gFBQDefaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
     FBQHookClass(NSUserDefaults.class, @selector(standardUserDefaults), ^id(IMP orig) {
         return ^id(id cls) { return gFBQDefaults; };
     });
 
-    // NSFileManager
     FBQHookInstance(NSFileManager.class, @selector(URLsForDirectory:inDomains:), ^id(IMP orig) {
         return ^NSArray *(NSFileManager *fm, NSSearchPathDirectory d, NSSearchPathDomainMask m) {
             NSArray *r = ((NSArray *(*)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask))orig)(fm, @selector(URLsForDirectory:inDomains:), d, m);
@@ -454,37 +443,21 @@ static void FBQInstallObjCHooks(void) {
         };
     });
 
-    // WebKit: kho dữ liệu web riêng (iOS 17+)
-    [[NSBundle bundleWithPath:@"/System/Library/Frameworks/WebKit.framework"] load];
-    Class wk = NSClassFromString(@"WKWebsiteDataStore");
-    SEL byId = NSSelectorFromString(@"dataStoreForIdentifier:");
-    if (wk && [wk respondsToSelector:byId]) {
-        NSMutableDictionary *st = FBQLoadState();
-        NSMutableDictionary *u = [NSMutableDictionary dictionaryWithDictionary:st[@"uuids"] ?: @{}];
-        if (!u[profile]) { u[profile] = [NSUUID UUID].UUIDString; st[@"uuids"] = u; FBQSaveState(st); }
-        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:u[profile]];
-        __block id store = nil;
-        FBQHookClass(wk, NSSelectorFromString(@"defaultDataStore"), ^id(IMP orig) {
-            return ^id(id cls) {
-                static dispatch_once_t once;
-                dispatch_once(&once, ^{
-                    store = ((id (*)(id, SEL, NSUUID *))objc_msgSend)(cls, byId, uuid);
-                });
-                return store ?: ((id (*)(id, SEL))orig)(cls, NSSelectorFromString(@"defaultDataStore"));
-            };
-        });
-    }
+    // WebKit: ĐÃ TẮT phần kho dữ liệu web riêng theo từng profile (WKWebsiteDataStore
+    // dataStoreForIdentifier:). API này cần một số quyền (entitlement) mà bản ký lại qua
+    // ESign/AltStore thường không có, nên lúc WebKit dựng kho dữ liệu riêng rất dễ crash
+    // ngay khi app vừa mở lại ở profile vừa chuyển sang. Library đã được chuyển hướng theo
+    // profile ở trên (bao gồm cả ~/Library/WebKit) nên việc tách theo profile vẫn có tác
+    // dụng dù không bật phần này.
 }
 
-// Chạy rất sớm (trước khi app đọc dữ liệu)
 __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
     @autoreleasepool {
-        gFBQRealHome = NSHomeDirectory();   // gọi trước khi hook
+        gFBQRealHome = NSHomeDirectory();
         NSString *cur = FBQSanitizeProfileName(FBQLoadState()[@"current"]);
         gFBQProfile = cur.length ? cur : @"default";
 
         if (![gFBQProfile isEqualToString:@"default"]) {
-            // Chống crash lặp: nếu lần mở trước chưa "ổn định" (flag còn sót) -> tự quay về default
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *flag = [gFBQRealHome stringByAppendingPathComponent:@"Library/fbq_boot.flag"];
             if ([fm fileExistsAtPath:flag]) {
@@ -502,9 +475,9 @@ __attribute__((constructor(101))) static void FBQProfilesBoot(void) {
             }
         }
 
-        FBQInstallKeychainFix();   // sửa nhóm Keychain cho bản sideload (chạy ở MỌI profile, kể cả default)
-        FBQSyncKeychain();   // keychain luôn khớp với profile đang dùng (kể cả khi vừa tự quay về default)
-        if ([gFBQProfile isEqualToString:@"default"]) return;   // profile gốc: không hook gì thêm
+        FBQInstallKeychainFix();
+        FBQSyncKeychain();
+        if ([gFBQProfile isEqualToString:@"default"]) return;
 
         NSString *root = [gFBQRealHome stringByAppendingPathComponent:@"Library/FBQProfiles"];
         gFBQProfileHome = [root stringByAppendingPathComponent:gFBQProfile];
@@ -532,7 +505,6 @@ static double CfgMax(void)      { return [Defs() doubleForKey:@"fbq.max"]; }
 static double CfgChance(void)   { return [Defs() doubleForKey:@"fbq.chance"]; }
 static NSInteger CfgLimit(void) { return [Defs() integerForKey:@"fbq.limit"]; }
 
-// Cache formatter + locale cố định để không bị đổi theo lịch/ngôn ngữ máy
 static NSString *TodayKey(void) {
     static NSDateFormatter *f; static dispatch_once_t t;
     dispatch_once(&t, ^{
@@ -612,7 +584,6 @@ static UIScrollView *BestScrollView(UIWindow *win) {
     return best;
 }
 
-// visited: tránh duyệt một đối tượng nhiều lần (accessibilityElements + subviews)
 static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, NSHashTable *visited, int depth) {
     if (!obj || depth > 25) return;
     if ([visited containsObject:obj]) return;
@@ -635,6 +606,109 @@ static void CollectStringsDeep(id obj, NSMutableArray<NSString *> *out, NSHashTa
             CollectStringsDeep(sub, out, visited, depth + 1);
         }
     }
+}
+
+#pragma mark - Lưu UID Nhóm GYSJ (NSUserDefaults + file .txt)
+
+static NSString *const kFBQuickJoinedGroupsDefaultsKey = @"FBQuick_JoinedGroupUIDs";
+
+static NSString *FBQuickJoinedGroupsFilePath(void) {
+    NSString *base = gFBQProfileHome ?: (gFBQRealHome ?: NSHomeDirectory());
+    return [base stringByAppendingPathComponent:@"Documents/FBQuick_joined_groups.txt"];
+}
+
+static NSString *FBQuickSanitizeGroupUID(id raw) {
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [[(NSString *)raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] copy];
+    if (trimmed.length < 5 || trimmed.length > 20) return nil;
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    if ([trimmed rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
+    return trimmed;
+}
+
+static NSString *FBQuickExtractGroupUIDFromIdentifier(NSString *aid) {
+    static NSString *const kPrefix = @"gysj-button-group-";
+    if (![aid isKindOfClass:[NSString class]] || ![aid hasPrefix:kPrefix]) return nil;
+    return FBQuickSanitizeGroupUID([aid substringFromIndex:kPrefix.length]);
+}
+
+static NSString *FBQuickExtractGroupUIDFromView(UIView *btn) {
+    UIView *cur = btn;
+    int steps = 0;
+    while (cur && steps < 10) {
+        NSString *uid = FBQuickExtractGroupUIDFromIdentifier(cur.accessibilityIdentifier);
+        if (uid.length) return uid;
+        cur = cur.superview;
+        steps++;
+    }
+    return nil;
+}
+
+static NSOrderedSet<NSString *> *FBQuickReadUIDsFromFile(NSString *path) {
+    NSMutableOrderedSet<NSString *> *set = [NSMutableOrderedSet orderedSet];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) return set;
+
+    NSString *content = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!content.length) return set;
+
+    NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *line in lines) {
+        NSString *uid = FBQuickSanitizeGroupUID(line);
+        if (uid) [set addObject:uid];
+    }
+    return set;
+}
+
+static BOOL FBQuickWriteUIDsToFileAtomic(NSOrderedSet<NSString *> *uids, NSString *path) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    if (dir.length && ![fm fileExistsAtPath:dir]) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    NSString *body = uids.count > 0
+        ? [[[uids array] componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]
+        : @"";
+    NSError *err = nil;
+    BOOL ok = [body writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    if (!ok) {
+        NSLog(@"[FBQuick] Loi ghi UID txt (%@): %@", path, err.localizedDescription);
+    }
+    return ok;
+}
+
+static NSMutableOrderedSet<NSString *> *FBQuickLoadAllJoinedUIDs(void) {
+    NSMutableOrderedSet<NSString *> *merged = [NSMutableOrderedSet orderedSet];
+    NSArray *defsArr = [Defs() arrayForKey:kFBQuickJoinedGroupsDefaultsKey];
+    for (id item in defsArr) {
+        NSString *uid = FBQuickSanitizeGroupUID(item);
+        if (uid) [merged addObject:uid];
+    }
+    [merged unionOrderedSet:FBQuickReadUIDsFromFile(FBQuickJoinedGroupsFilePath())];
+    return merged;
+}
+
+static BOOL FBQuickHasJoinedGroupUID(NSString *rawUID) {
+    NSString *uid = FBQuickSanitizeGroupUID(rawUID);
+    if (!uid.length) return NO;
+    return [FBQuickLoadAllJoinedUIDs() containsObject:uid];
+}
+
+static BOOL FBQuickSaveJoinedGroupUID(NSString *rawUID) {
+    NSString *uid = FBQuickSanitizeGroupUID(rawUID);
+    if (!uid.length) return NO;
+
+    NSMutableOrderedSet<NSString *> *merged = FBQuickLoadAllJoinedUIDs();
+    if ([merged containsObject:uid]) {
+        return YES;
+    }
+    [merged addObject:uid];
+
+    NSUserDefaults *ud = Defs();
+    [ud setObject:[merged array] forKey:kFBQuickJoinedGroupsDefaultsKey];
+    [ud synchronize];
+
+    return FBQuickWriteUIDsToFileAtomic(merged, FBQuickJoinedGroupsFilePath());
 }
 
 #pragma mark - Dò URL Scheme
@@ -660,7 +734,6 @@ static void FBQAppendURLLogLine(NSString *line) {
     }
 }
 
-// Cờ chống đệ quy: ghi log có thể tạo NSURL mới -> gọi lại hook -> lặp vô hạn
 static __thread BOOL sFBQInLog = NO;
 
 static void FBQLogCapturedURL(NSString *source, NSURL *url) {
@@ -699,7 +772,6 @@ static void FBQInstallURLSniffer(void) {
             }));
         }
 
-        // Ghi lại nội dung app đưa vào clipboard (vd: bấm "Sao chép liên kết" trong nhóm)
         SEL selSetStr = @selector(setString:);
         Method mSetStr = class_getInstanceMethod(UIPasteboard.class, selSetStr);
         if (mSetStr) {
@@ -787,7 +859,6 @@ static void FBQInspectObjectForGroupID(id obj, NSMutableString *out, NSMutableAr
         for (unsigned int i = 0; i < ivarCount && i < 30; i++) {
             const char *iname = ivar_getName(ivars[i]);
             if (!iname) continue;
-            // Chỉ đọc ivar kiểu đối tượng (@). object_getIvar trên kiểu nguyên thuỷ sẽ crash
             const char *enc = ivar_getTypeEncoding(ivars[i]);
             if (!enc || enc[0] != '@') continue;
             NSString *key = [NSString stringWithUTF8String:iname];
@@ -819,10 +890,8 @@ static void FBQInspectObjectForGroupID(id obj, NSMutableString *out, NSMutableAr
     } @catch (__unused NSException *e) {}
 }
 
-// Danh sách nhóm đã quét được (tên -> các ID), cộng dồn khi cuộn
 static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gFBQGroupIDs;
 
-// ID dạng GraphQL thường là base64 của "group:123456789"
 static NSString *FBQDecodeBase64ID(NSString *s) {
     if (s.length < 8 || s.length > 120) return nil;
     NSString *t = [[s stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
@@ -833,8 +902,6 @@ static NSString *FBQDecodeBase64ID(NSString *s) {
     return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
 }
 
-// Duyệt sâu đối tượng (ivar, dictionary, array), gom mọi dãy số dài như ID.
-// best = ID nằm ở đường dẫn có chữ "group" (đáng tin hơn)
 static void FBQHarvest(id obj, NSString *path, NSMutableArray<NSString *> *ids, NSMutableArray<NSString *> *best,
                        NSMutableString *log, NSHashTable *seen, int depth) {
     if (!obj || depth > 5) return;
@@ -897,7 +964,7 @@ static void FBQHarvest(id obj, NSString *path, NSMutableArray<NSString *> *ids, 
             Ivar *iv = class_copyIvarList(c, &cnt);
             for (unsigned int i = 0; i < cnt && visited < 80; i++, visited++) {
                 const char *enc = ivar_getTypeEncoding(iv[i]);
-                if (!enc || enc[0] != '@' || enc[1] == '?') continue;   // chỉ đối tượng, bỏ block/kiểu nguyên thuỷ
+                if (!enc || enc[0] != '@' || enc[1] == '?') continue;
                 id val = object_getIvar(obj, iv[i]);
                 if (!val) continue;
                 const char *nm = ivar_getName(iv[i]);
@@ -908,7 +975,6 @@ static void FBQHarvest(id obj, NSString *path, NSMutableArray<NSString *> *ids, 
     } @catch (__unused NSException *e) {}
 }
 
-// Lấy model thật của dòng nhóm từ dataSource của CKCollectionView rồi dò ID trong đó
 static void FBQHarvestRowModel(UIView *row, NSMutableString *log, NSMutableArray<NSString *> *ids,
                                NSMutableArray<NSString *> *best) {
     @try {
@@ -1127,7 +1193,6 @@ static BOOL IsAddFriendLabel(NSString *label) {
     return NO;
 }
 
-// Hỗ trợ: "N bạn chung", "N người bạn chung", "N mutual friend(s)"
 static NSInteger ExtractMutualFromString(NSString *s) {
     if (!s.length) return -1;
     NSString *n = Norm(s);
@@ -1223,7 +1288,6 @@ static BOOL FBQActivateView(UIView *v) {
                     NSArray *targets = [gr valueForKey:@"_targets"];
                     for (id t in targets) {
                         id target = [t valueForKey:@"_target"];
-                        // _action là SEL: KVC trả về NSValue chứ không phải NSString
                         id av = [t valueForKey:@"_action"];
                         SEL action = NULL;
                         if ([av isKindOfClass:NSString.class]) {
@@ -1242,6 +1306,147 @@ static BOOL FBQActivateView(UIView *v) {
         cur = cur.superview;
     }
     return NO;
+}
+
+#pragma mark - License (gọi API Vercel bạn tự host, xem /api/license trong backend)
+
+#define FBQ_LICENSE_ENDPOINT @"https://TEN-DU-AN-CUA-BAN.vercel.app/api/license"
+#define FBQ_LICENSE_RECHECK_SEC (2 * 3600.0)   // kiểm tra ngầm lại mỗi 2 giờ trong lúc app đang mở
+
+static NSString *FBQLicenseKey(void) { return [Defs() stringForKey:@"fbq.license.key"]; }
+static NSString *FBQDeviceID(void) {
+    return [UIDevice.currentDevice identifierForVendor].UUIDString ?: @"UNKNOWN-DEVICE";
+}
+
+// Ghi các giá trị config server trả về vào NSUserDefaults, để mọi hàm Cfg*() hiện có
+// (CfgMin/CfgMax/CfgChance/CfgLimit/CfgFriendLimit/CfgGroupLimit/fbq.speed/fbq.hide/...)
+// tự động dùng đúng giá trị khách đã chỉnh trên trang customer.html.
+static void FBQApplyServerConfig(NSDictionary *c) {
+    if (![c isKindOfClass:NSDictionary.class]) return;
+    NSDictionary<NSString *, NSString *> *map = @{
+        @"min": @"fbq.min", @"max": @"fbq.max", @"chance": @"fbq.chance", @"limit": @"fbq.limit",
+        @"friendLimit": @"fbq.flimit", @"groupLimit": @"fbq.glimit", @"speed": @"fbq.speed",
+        @"hideSponsored": @"fbq.hide", @"reelsWait": @"fbq.reelsWait",
+        @"friendBtn": @"fbq.friendBtn", @"groupBtn": @"fbq.groupBtn",
+    };
+    for (NSString *serverKey in map) {
+        id v = c[serverKey]; if (!v) continue;
+        [Defs() setObject:v forKey:map[serverKey]];
+    }
+}
+
+static BOOL FBQLicenseValidCached(void) {
+    NSDate *checked = [Defs() objectForKey:@"fbq.license.checkedAt"];
+    if (!checked || ![Defs() boolForKey:@"fbq.license.valid"]) return NO;
+    NSDate *exp = [Defs() objectForKey:@"fbq.license.exp"];
+    if (exp && [exp timeIntervalSinceNow] < 0) return NO;
+    return YES;
+}
+
+static void FBQLicenseVerify(NSString *key, void (^done)(BOOL ok, NSString *reason)) {
+    if (!key.length) { done(NO, @"Chưa nhập key"); return; }
+    NSURL *url = [NSURL URLWithString:FBQ_LICENSE_ENDPOINT];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    NSDictionary *body = @{ @"key": key, @"device": FBQDeviceID() };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err || !data) { done(NO, @"Không kết nối được máy chủ kiểm tra key."); return; }
+            id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (![j isKindOfClass:NSDictionary.class] || ![j[@"ok"] boolValue]) {
+                NSString *reason = [j isKindOfClass:NSDictionary.class] ? j[@"reason"] : nil;
+                done(NO, reason ?: @"Key không hợp lệ."); return;
+            }
+            [Defs() setBool:YES forKey:@"fbq.license.valid"];
+            [Defs() setObject:NSDate.date forKey:@"fbq.license.checkedAt"];
+            [Defs() setObject:key forKey:@"fbq.license.key"];
+            id exp = j[@"expiresAt"];
+            if ([exp isKindOfClass:NSString.class]) {
+                NSISO8601DateFormatter *f = [NSISO8601DateFormatter new];
+                NSDate *d = [f dateFromString:exp];
+                if (d) [Defs() setObject:d forKey:@"fbq.license.exp"];
+            } else {
+                [Defs() removeObjectForKey:@"fbq.license.exp"];
+            }
+            FBQApplyServerConfig(j[@"config"]);
+            done(YES, nil);
+        });
+    }];
+    [task resume];
+}
+
+static void FBQPromptLicense(UIButton *anchor, void (^onSuccess)(void)) {
+    UIViewController *top = TopVC();
+    if (!top) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FBQPromptLicense(anchor, onSuccess);
+        });
+        return;
+    }
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Nhập key kích hoạt"
+        message:[NSString stringWithFormat:@"Mã máy: %@", FBQDeviceID()] preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Key"; tf.text = FBQLicenseKey(); tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    }];
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Sao chép mã máy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        UIPasteboard.generalPasteboard.string = FBQDeviceID();
+        FBQPromptLicense(anchor, onSuccess);
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Xác nhận" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        UIAlertController *s = wa; if (!s) return;
+        NSString *k = [s.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        FBQLicenseVerify(k, ^(BOOL ok, NSString *reason) {
+            if (ok) { onSuccess(); return; }
+            UIAlertController *e = [UIAlertController alertControllerWithTitle:@"Không kích hoạt được"
+                message:reason preferredStyle:UIAlertControllerStyleAlert];
+            [e addAction:[UIAlertAction actionWithTitle:@"Thử lại" style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *y) { FBQPromptLicense(anchor, onSuccess); }]];
+            [top presentViewController:e animated:YES completion:nil];
+        });
+    }]];
+    [top presentViewController:a animated:YES completion:nil];
+}
+
+static BOOL FBQLicenseGate(void) { return FBQLicenseValidCached(); }
+
+static void FBQLicenseStartBackgroundRecheck(FBQController *owner) {
+    [NSTimer scheduledTimerWithTimeInterval:FBQ_LICENSE_RECHECK_SEC repeats:YES block:^(NSTimer *t) {
+        NSString *key = FBQLicenseKey();
+        if (!key.length) return;
+        FBQLicenseVerify(key, ^(BOOL ok, NSString *reason) {
+            if (!ok && ![reason isEqualToString:@"Không kết nối được máy chủ kiểm tra key."]) {
+                owner.running = NO;
+                [Defs() setBool:NO forKey:@"fbq.license.valid"];
+                [owner toast:@"Key đã bị khoá hoặc hết hạn. Mở menu để nhập lại."];
+            }
+        });
+    }];
+}
+
+#pragma mark - Chống dò / dịch ngược lúc chạy (chỉ gây khó, không chặn tuyệt đối)
+
+static void FBQDenyDebugger(void) {
+    void *h = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_NOW);
+    if (!h) return;
+    typedef int (*ptrace_t)(int, pid_t, caddr_t, int);
+    ptrace_t ptrace_fn = (ptrace_t)dlsym(h, "ptrace");
+    if (ptrace_fn) ptrace_fn(31 /* PT_DENY_ATTACH */, 0, 0, 0);
+    dlclose(h);
+}
+static BOOL FBQIsBeingTraced(void) {
+    struct kinfo_proc info; size_t size = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) return NO;
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+}
+static void FBQStartAntiDebugWatch(FBQController *owner) {
+    [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *t) {
+        if (FBQIsBeingTraced()) { owner.running = NO; exit(0); }
+    }];
 }
 
 #pragma mark - Controller
@@ -1268,10 +1473,27 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)install {
-    FBQInstallURLSniffer();
+    FBQDenyDebugger();
     [Defs() registerDefaults:@{ @"fbq.min": @4.0, @"fbq.max": @9.0, @"fbq.chance": @35.0, @"fbq.limit": @40,
                                 @"fbq.hide": @NO, @"fbq.friendBtn": @NO, @"fbq.groupBtn": @NO,
                                 @"fbq.glimit": @10, @"fbq.flimit": @15, @"fbq.reelsWait": @YES, @"fbq.speed": @1.0 }];
+    void (^startReal)(void) = ^{
+        [self reallyInstall];
+        FBQLicenseStartBackgroundRecheck(self);
+        FBQStartAntiDebugWatch(self);
+    };
+    if (FBQLicenseValidCached()) {
+        startReal();
+        FBQLicenseVerify(FBQLicenseKey(), ^(BOOL ok, NSString *reason) {
+            if (!ok) [self toast:@"Key đã bị khoá hoặc hết hạn. Mở menu để nhập lại."];
+        });
+    } else {
+        FBQPromptLicense(self.button, startReal);
+    }
+}
+
+- (void)reallyInstall {
+    FBQInstallURLSniffer();
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         UIWindow *w = HostWindow(); if (!w) return;
         if (!self.button) [self buildButton];
@@ -1294,7 +1516,6 @@ static BOOL FBQActivateView(UIView *v) {
         [self applySpeed:w];
     }];
 
-    // Quét ẩn bài tài trợ nhanh hơn (0.25s) để giảm nháy khi cell được tái sử dụng
     [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
         if (![Defs() boolForKey:@"fbq.hide"]) return;
         UIWindow *w = HostWindow(); if (!w) return;
@@ -1374,7 +1595,10 @@ static BOOL FBQActivateView(UIView *v) {
     if (running) [self scheduleNext];
 }
 
-- (void)onTap { self.running = !self.running; }
+- (void)onTap {
+    if (!FBQLicenseGate()) { [self toast:@"Cần kích hoạt key trước"]; return; }
+    self.running = !self.running;
+}
 
 - (void)onLong:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
@@ -1466,7 +1690,6 @@ static BOOL FBQActivateView(UIView *v) {
     [TopVC() presentViewController:a animated:YES completion:nil];
 }
 
-// Quét các dòng nhóm đang hiển thị, cộng dồn kết quả (cuộn rồi quét lại để lấy thêm)
 - (void)scanGroupIDs {
     UIWindow *w = HostWindow(); if (!w) return;
     NSMutableArray<UIView *> *all = [NSMutableArray array];
@@ -1575,6 +1798,7 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)doSwitch:(NSString *)p {
+    if (!FBQLicenseGate()) { [self toast:@"Cần kích hoạt key trước"]; return; }
     NSString *err = nil;
     if (!FBQSwitchProfile(p, &err)) { [self toast:err ?: @"Lỗi chuyển profile"]; return; }
     [self toast:@"Đã chuyển. Đang thoát…"];
@@ -1668,7 +1892,7 @@ static BOOL FBQActivateView(UIView *v) {
     }
 }
 
-#pragma mark Kết bạn hàng loạt (ưu tiên bạn chung cao -> không có bạn chung -> đủ số lượng)
+#pragma mark Kết bạn hàng loạt
 
 - (void)promptAddFriendsBatch {
     if (self.batchFriendRunning) {
@@ -1721,6 +1945,7 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)stepBatchAddFriends {
+    if (!FBQLicenseGate()) { self.batchFriendRunning = NO; [self toast:@"Cần kích hoạt key trước"]; return; }
     if (!self.batchFriendRunning) return;
     if (self.batchFriendRemaining <= 0 || FriendsToday() >= CfgFriendLimit()) {
         self.batchFriendRunning = NO;
@@ -1860,6 +2085,8 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (NSString *)candidateKeyForGroupButton:(UIView *)btn win:(UIWindow *)win {
+    NSString *uid = FBQuickExtractGroupUIDFromView(btn);
+    if (uid.length) return [NSString stringWithFormat:@"uid|%@", uid];
     NSString *title = GroupTitleForJoinButton(btn, win);
     if (title.length) return [NSString stringWithFormat:@"grp|%@", Norm(title)];
     CGRect r = [btn convertRect:btn.bounds toView:win];
@@ -1867,6 +2094,7 @@ static BOOL FBQActivateView(UIView *v) {
 }
 
 - (void)stepBatchJoinGroups {
+    if (!FBQLicenseGate()) { self.batchGroupRunning = NO; [self toast:@"Cần kích hoạt key trước"]; return; }
     if (!self.batchGroupRunning) return;
     if (self.batchGroupRemaining <= 0 || GroupsToday() >= CfgGroupLimit()) {
         self.batchGroupRunning = NO;
@@ -1884,6 +2112,7 @@ static BOOL FBQActivateView(UIView *v) {
     UIView *best = nil;
     CGFloat bestY = CGFLOAT_MAX;
     NSString *bestKey = nil;
+    NSString *bestUID = nil;
 
     for (UIView *v in all) {
         if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
@@ -1894,6 +2123,9 @@ static BOOL FBQActivateView(UIView *v) {
         CGPoint c = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
         if (!CGRectContainsPoint(zone, c)) continue;
 
+        NSString *uid = FBQuickExtractGroupUIDFromView(v);
+        if (uid.length && FBQuickHasJoinedGroupUID(uid)) continue;
+
         NSString *key = [self candidateKeyForGroupButton:v win:win];
         if ([self.triedGroupKeys containsObject:key]) continue;
 
@@ -1901,6 +2133,7 @@ static BOOL FBQActivateView(UIView *v) {
             bestY = c.y;
             best = v;
             bestKey = key;
+            bestUID = uid;
         }
     }
 
@@ -1935,6 +2168,7 @@ static BOOL FBQActivateView(UIView *v) {
                        ![before isEqualToString:best.accessibilityLabel ?: @""];
         if (changed) {
             BumpGroups();
+            if (bestUID.length) FBQuickSaveJoinedGroupUID(bestUID);
             self.batchGroupRemaining--;
             [self toast:[NSString stringWithFormat:@"Đã tham gia • Còn %ld (%ld/%ld)",
                          (long)self.batchGroupRemaining, (long)GroupsToday(), (long)CfgGroupLimit()]];
@@ -1951,6 +2185,7 @@ static BOOL FBQActivateView(UIView *v) {
 #pragma mark Like
 
 - (void)tryLike {
+    if (!FBQLicenseGate()) { self.running = NO; return; }
     UIWindow *win = HostWindow(); if (!win) return;
     NSMutableArray<UIView *> *all = [NSMutableArray array];
     CollectViews(win, all);
