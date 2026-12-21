@@ -1452,6 +1452,18 @@ static NSInteger gFBQPymkSwipes = 0;
 static BOOL gFBQPymkTapPending = NO;                    // đang thử bấm một thẻ
 static int gFBQPymkStartStrategy = 0;                   // cách bấm đã thành công lần trước
 static NSInteger gFBQPymkFails = 0;                     // số thẻ liên tiếp bấm không ăn
+
+// Đăng bài tự động (vào trang cá nhân -> mở ô soạn -> gõ -> Đăng)
+static BOOL gFBQPostBusy = NO;
+static NSInteger gFBQPostStage = 0;
+static NSInteger gFBQPostTicks = 0;      // số nhịp đã chờ ở bước hiện tại
+static NSInteger gFBQPostScrolls = 0;
+static NSInteger gFBQPostPresses = 0;     // số lần đã bấm Xong/Đăng
+static __weak UIView *gFBQPostEntry = nil;   // nút mở màn soạn bài (để thử cách bấm khác nếu chưa mở)
+static int gFBQPostEntryStrategy = 0;
+static BOOL gFBQPostSentPost = NO;         // đã bấm "Đăng" (không bấm lần hai)
+static NSInteger gFBQPostQuiet = 0;       // số nhịp liên tiếp không còn màn soạn bài
+static NSString *gFBQPostText = nil;
 static NSInteger gFBQCommentSessionCount = 0;
 static NSInteger gFBQHomeAddSessionCount = 0;
 
@@ -1731,6 +1743,40 @@ static UIView *FBQFindViewByIDAnyWindow(NSString *ident) {
     return nil;
 }
 
+// Tab ở thanh dưới cùng, không dùng ID viết cứng:
+// 1) ID đã tự lưu từ lần trước (nếu còn trên màn hình) 2) theo nhãn 3) theo vị trí (hồ sơ = ngoài cùng bên phải, trang chủ = ngoài cùng bên trái)
+static UIView *FBQFindTabItem(NSArray<UIView *> *all, BOOL profile) {
+    NSString *cacheKey = profile ? @"fbq.profileTabID" : @"fbq.homeTabID";
+    NSMutableArray<UIView *> *tabs = [NSMutableArray array];
+    for (UIView *v in all) {
+        if (![v.accessibilityIdentifier hasPrefix:@"tab-bar-item-"] || !v.window || v.hidden) continue;
+        if (![NSStringFromClass(v.class) containsString:@"TabBarItem"]) continue;
+        [tabs addObject:v];
+    }
+    if (!tabs.count) return nil;
+
+    NSString *cached = [Defs() stringForKey:cacheKey];
+    if (cached.length) {
+        for (UIView *v in tabs) if ([v.accessibilityIdentifier isEqualToString:cached]) return v;
+    }
+    NSArray<NSString *> *keys = profile ? @[@"trang cá nhân", @"profile"] : @[@"trang chủ", @"home"];
+    for (UIView *v in tabs) {
+        NSString *l = Norm(v.accessibilityLabel);
+        for (NSString *k in keys) {
+            if (![l containsString:Norm(k)]) continue;
+            [Defs() setObject:v.accessibilityIdentifier forKey:cacheKey];   // chỉ lưu khi khớp nhãn
+            return v;
+        }
+    }
+    UIView *pick = nil;
+    CGFloat best = profile ? -CGFLOAT_MAX : CGFLOAT_MAX;
+    for (UIView *v in tabs) {
+        CGFloat x = [v convertRect:v.bounds toView:v.window].origin.x;
+        if (profile ? (x > best) : (x < best)) { best = x; pick = v; }
+    }
+    return pick;
+}
+
 static UIView *FBQFindSendButtonAnyWindow(void) {
     for (UIWindow *w in FBQAllWindows()) {
         UIView *v = FBQFindSendCommentButton(w);
@@ -1874,7 +1920,8 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
                                 @"fbq.hide": @NO, @"fbq.friendBtn": @NO, @"fbq.groupBtn": @NO,
                                 @"fbq.glimit": @10, @"fbq.flimit": @15, @"fbq.reelsWait": @YES, @"fbq.speed": @1.0,
                                 @"fbq.autoComment": @NO, @"fbq.homePYMK": @NO,
-                                @"fbq.commentText": @"Hay quá|Cảm ơn bạn đã chia sẻ|Bài viết hữu ích" }];
+                                @"fbq.commentText": @"Hay quá|Cảm ơn bạn đã chia sẻ|Bài viết hữu ích",
+                                @"fbq.postText": @"" }];
     void (^startReal)(void) = ^{
         [self reallyInstall];
         FBQLicenseStartBackgroundRecheck(self);
@@ -2061,6 +2108,10 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     [self addToggle:@"Tự kết bạn gợi ý (Trang chủ / tab Bạn bè)" key:@"fbq.homePYMK" to:a];
     [a addAction:[UIAlertAction actionWithTitle:@"Nội dung bình luận…"
                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showCommentTexts]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đăng bài ngay (vào trang cá nhân)"
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self startAutoPost]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Nội dung bài đăng…"
+                                          style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showPostTexts]; }]];
     [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Profile: %@ (đổi)…", FBQCurrentProfile()]
                                           style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self showProfiles]; }]];
 
@@ -2508,6 +2559,57 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
     return [NSString stringWithFormat:@"%@|%.0f|%.0f", btn.accessibilityLabel ?: @"", r.origin.x, r.origin.y];
 }
 
+// Nhóm có câu hỏi xét duyệt: FB mở màn Bloks (có nút "Đóng" và "Gửi") đè lên feed.
+// Không trả lời, không bấm "Gửi": chỉ bấm "Đóng" rồi đi tiếp nhóm sau.
+- (BOOL)dismissGroupQuestionnaire:(NSArray<UIView *> *)all {
+    // Bước 2: hộp xác nhận "Thoát mà không trả lời?" -> chọn "Thoát" (vẫn không trả lời)
+    UIView *exitBtn = nil;
+    BOOL exitAlert = NO;
+    for (UIView *v in all) {
+        NSString *l = Norm(v.accessibilityLabel);
+        if (!l.length) continue;
+        if ([l hasPrefix:Norm(@"thoát mà không trả lời")]) exitAlert = YES;
+        if (!exitBtn && v.isAccessibilityElement && [l isEqualToString:Norm(@"thoát")] &&
+            [NSStringFromClass(v.class) containsString:@"AlertController"]) exitBtn = v;
+    }
+    if (exitAlert) {
+        BOOL done = NO;
+        UIViewController *top = TopVC();
+        while (top.presentedViewController) top = top.presentedViewController;
+        if ([top isKindOfClass:UIAlertController.class]) {
+            UIAlertController *ac = (UIAlertController *)top;
+            for (UIAlertAction *act in ac.actions) {
+                if (![Norm(act.title) isEqualToString:Norm(@"thoát")]) continue;
+                void (^handler)(UIAlertAction *) = [act valueForKey:@"handler"];
+                if (handler) handler(act);
+                [ac dismissViewControllerAnimated:YES completion:nil];
+                done = YES;
+                break;
+            }
+        }
+        if (!done && exitBtn) { FBQActivateView(exitBtn); done = YES; }
+        if (done) { [self toast:@"Thoát, không trả lời câu hỏi nhóm"]; return YES; }
+    }
+
+    UIView *closeBtn = nil, *sendBtn = nil;
+    BOOL bloks = NO, looksLikeQuestions = NO;
+    for (UIView *v in all) {
+        if ([NSStringFromClass(v.class) hasPrefix:@"BKBloks"]) bloks = YES;
+        NSString *l = Norm(v.accessibilityLabel);
+        if (!l.length) continue;
+        if ([l containsString:Norm(@"quy tắc nhóm")] || [l containsString:Norm(@"câu hỏi")] ||
+            [l containsString:Norm(@"tôi đồng ý")] || [l containsString:@"group rules"])
+            looksLikeQuestions = YES;
+        if (!v.isAccessibilityElement) continue;
+        if (!closeBtn && ([l isEqualToString:Norm(@"đóng")] || [l isEqualToString:@"close"])) closeBtn = v;
+        if (!sendBtn && ([l isEqualToString:Norm(@"gửi")] || [l isEqualToString:@"submit"] || [l isEqualToString:@"send"])) sendBtn = v;
+    }
+    if (!(bloks && looksLikeQuestions && closeBtn && sendBtn)) return NO;
+    FBQActivateView(closeBtn);
+    [self toast:@"Nhóm có câu hỏi xét duyệt, bỏ qua"];
+    return YES;
+}
+
 - (void)stepBatchJoinGroups {
     if (!FBQLicenseGate()) { self.batchGroupRunning = NO; [self toast:@"Cần kích hoạt key trước"]; return; }
     if (!self.batchGroupRunning) return;
@@ -2522,6 +2624,13 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
 
     NSMutableArray<UIView *> *all = [NSMutableArray array];
     CollectViews(win, all);
+
+    if ([self dismissGroupQuestionnaire:all]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self stepBatchJoinGroups];
+        });
+        return;
+    }
 
     CGRect zone = UIEdgeInsetsInsetRect(win.bounds, UIEdgeInsetsMake(100, 0, 60, 0));
     UIView *best = nil;
@@ -2635,6 +2744,256 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
         }
         NSLog(@"[FBQ] like activate=%d changed=%d label=%@", ok, changed, before);
     });
+}
+
+#pragma mark Đăng bài tự động
+
+- (void)showPostTexts {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Nội dung bài đăng"
+                                                               message:@"Nhiều nội dung thì ngăn cách bằng dấu |, mỗi lần đăng chọn ngẫu nhiên một nội dung."
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = [Defs() stringForKey:@"fbq.postText"];
+        tf.placeholder = @"Nội dung 1|Nội dung 2";
+    }];
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        UIAlertController *s = wa; if (!s) return;
+        [Defs() setObject:(s.textFields.firstObject.text ?: @"") forKey:@"fbq.postText"];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [TopVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (NSArray<UIView *> *)postAllViews {
+    NSMutableArray<UIView *> *all = [NSMutableArray array];
+    for (UIWindow *w in FBQAllWindows()) CollectViews(w, all);
+    return all;
+}
+
+// View đang nằm trên màn hình, có nhãn chứa một trong các cụm
+- (UIView *)postFindLabelContaining:(NSArray<NSString *> *)needles in:(NSArray<UIView *> *)all {
+    for (UIView *v in all) {
+        if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
+        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
+        NSString *l = Norm(v.accessibilityLabel);
+        if (!l.length || !v.window) continue;
+        CGRect r = [v convertRect:v.bounds toView:v.window];
+        if (r.size.width < 20 || r.size.height < 14 || !CGRectIntersectsRect(r, v.window.bounds)) continue;
+        for (NSString *n in needles) if ([l containsString:Norm(n)]) return v;
+    }
+    return nil;
+}
+
+- (UIView *)postFindLabelEqual:(NSArray<NSString *> *)names in:(NSArray<UIView *> *)all {
+    for (UIView *v in all) {
+        if (v == self.button || v == self.friendButton || v == self.groupButton) continue;
+        if (!(v.isAccessibilityElement || [v isKindOfClass:UIControl.class])) continue;
+        NSString *l = Norm(v.accessibilityLabel);
+        if (!l.length || !v.window || v.hidden || v.alpha < 0.1) continue;
+        for (NSString *n in names) if ([l isEqualToString:Norm(n)]) return v;
+    }
+    return nil;
+}
+
+- (void)postFail:(NSString *)why {
+    NSInteger st = gFBQPostStage;
+    gFBQPostBusy = NO;
+    gFBQPostStage = 0;
+    [self toast:[NSString stringWithFormat:@"Đăng bài dừng ở bước %ld: %@", (long)st, why]];
+}
+
+- (void)postNext:(NSInteger)stage {
+    if (stage != gFBQPostStage) { gFBQPostStage = stage; gFBQPostTicks = 0; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self postStep];
+    });
+}
+
+- (void)startAutoPost {
+    if (gFBQPostBusy) { [self toast:@"Đang đăng bài…"]; return; }
+    if (!FBQLicenseGate()) { [self toast:@"Cần kích hoạt key trước"]; return; }
+    NSMutableArray<NSString *> *pool = [NSMutableArray array];
+    for (NSString *p in [([Defs() stringForKey:@"fbq.postText"] ?: @"") componentsSeparatedByString:@"|"]) {
+        NSString *t = [p stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (t.length) [pool addObject:t];
+    }
+    if (!pool.count) { [self toast:@"Chưa có nội dung bài đăng (menu > Nội dung bài đăng…)"]; return; }
+    gFBQPostText = pool[arc4random_uniform((uint32_t)pool.count)];
+    self.running = NO;                       // dừng vòng lặp chính để khỏi cuộn lung tung
+    gFBQPostBusy = YES;
+    gFBQPostScrolls = 0;
+    gFBQPostPresses = 0;
+    gFBQPostEntry = nil;
+    gFBQPostEntryStrategy = 0;
+    gFBQPostSentPost = NO;
+    gFBQPostQuiet = 0;
+    gFBQPostStage = 0;
+    [self toast:@"Bắt đầu đăng bài…"];
+    [self postNext:1];
+}
+
+- (void)postStep {
+    if (!gFBQPostBusy) return;
+    gFBQPostTicks++;
+    UIWindow *win = HostWindow();
+    if (!win) { [self postFail:@"không có cửa sổ chính"]; return; }
+    NSArray<UIView *> *all = [self postAllViews];
+    BOOL composerOpen = FBQFindViewByIDAnyWindow(@"composer-view") != nil;
+
+    // Đã ở màn soạn bài (dù vào bằng đường nào) thì nhảy thẳng tới bước gõ
+    if (composerOpen && gFBQPostStage < 3) { [self postNext:3]; return; }
+
+    switch (gFBQPostStage) {
+        case 1: {   // vào trang cá nhân của mình
+            UIView *tab = FBQFindTabItem(all, YES);
+            BOOL tabSelected = tab && (tab.accessibilityTraits & UIAccessibilityTraitSelected);
+            if (tabSelected || [self postFindLabelContaining:@[@"chỉnh sửa trang cá nhân", @"edit profile"] in:all]) {
+                [self postNext:2];
+                return;
+            }
+            if (!tab) { [self postFail:@"không thấy thanh tab dưới cùng"]; return; }
+            if (gFBQPostTicks > 12) { [self postFail:@"không vào được trang cá nhân"]; return; }
+            if (gFBQPostTicks % 4 == 1) FBQActivateView(tab);
+            [self postNext:1];
+            return;
+        }
+        case 2: {   // ô "Bạn đang nghĩ gì?" trên trang cá nhân (feed-inline-composer-button)
+            UIView *entry = FBQFindViewByIDAnyWindow(@"feed-inline-composer-button");
+            if (!entry) entry = FBQFindViewByIDAnyWindow(@"inline-composer-create-post");
+            if (!entry) entry = [self postFindLabelContaining:@[@"bạn đang nghĩ gì", @"đang nghĩ gì", @"what's on your mind", @"tạo bài viết"] in:all];
+            if (entry && entry.window) {
+                CGRect r = [entry convertRect:entry.bounds toView:entry.window];
+                if (CGRectIntersectsRect(r, UIEdgeInsetsInsetRect(entry.window.bounds, UIEdgeInsetsMake(80, 0, 60, 0)))) {
+                    gFBQPostEntry = entry;
+                    gFBQPostEntryStrategy = 0;
+                    FBQPymkFireStrategy(entry, entry.window, 0);
+                    [self postNext:3];
+                    return;
+                }
+            }
+            UIScrollView *sv = BestScrollView(win);
+            CGFloat maxY = sv ? (sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height) : 0;
+            if (sv && gFBQPostScrolls < 3 && sv.contentOffset.y < maxY - 2) {
+                gFBQPostScrolls++;
+                CGFloat nextY = MIN(maxY, sv.contentOffset.y + 260);
+                [UIView animateWithDuration:0.4 animations:^{ sv.contentOffset = CGPointMake(sv.contentOffset.x, nextY); }];
+                [self postNext:2];
+                return;
+            }
+            [self toast:@"Không thấy ô soạn bài trên trang cá nhân, thử nút Tạo ở Trang chủ"];
+            [self postNext:6];
+            return;
+        }
+        case 6: {   // đường dự phòng: Trang chủ > nút "Tạo"
+            UIView *create = FBQFindViewByIDAnyWindow(@"trep-composer-button");
+            if (create) { FBQActivateView(create); [self postNext:7]; return; }
+            UIView *tab = FBQFindTabItem(all, NO);
+            if (!tab || gFBQPostTicks > 10) { [self postFail:@"không thấy nút Tạo ở Trang chủ"]; return; }
+            if (gFBQPostTicks % 4 == 1) FBQActivateView(tab);
+            [self postNext:6];
+            return;
+        }
+        case 7: {   // chọn "Bài viết" trong menu Tạo
+            UIView *item = [self postFindLabelEqual:@[@"bài viết", @"post", @"tạo bài viết"] in:all];
+            if (item) { FBQActivateView(item); [self postNext:3]; return; }
+            if (gFBQPostTicks > 8) { [self postFail:@"không thấy mục \"Bài viết\" trong menu Tạo"]; return; }
+            [self postNext:7];
+            return;
+        }
+        case 3: {   // màn soạn bài: focus ô composer-text-view và gõ
+            UIView *tv = FBQFindViewByIDAnyWindow(@"composer-text-view");
+            if (!tv) {
+                // chưa mở được màn soạn bài: sau mỗi 3 nhịp thử cách bấm mạnh hơn trên nút mở
+                UIView *entry = gFBQPostEntry;
+                if (entry && entry.window && !composerOpen && gFBQPostTicks % 3 == 0 && gFBQPostEntryStrategy < 4) {
+                    gFBQPostEntryStrategy++;
+                    FBQPymkFireStrategy(entry, entry.window, gFBQPostEntryStrategy);
+                }
+                if (gFBQPostTicks > 14) { [self postFail:@"không mở được màn soạn bài (composer-text-view)"]; return; }
+                [self postNext:3];
+                return;
+            }
+            UIResponder *fr = FBQCurrentFirstResponder();
+            if (fr != tv) {
+                [tv becomeFirstResponder];
+                fr = FBQCurrentFirstResponder();
+            }
+            if (!fr) fr = tv;
+            if ([fr conformsToProtocol:@protocol(UIKeyInput)]) {
+                [(id<UIKeyInput>)fr insertText:gFBQPostText];
+                gFBQPostPresses = 0;
+                [self postNext:4];
+                return;
+            }
+            if (gFBQPostTicks > 6) { [self postFail:@"ô nhập không nhận chữ (không phải UIKeyInput)"]; return; }
+            [self postNext:3];
+            return;
+        }
+        case 4: {   // màn soạn bài: bấm "Tiếp" (hoặc "Đăng") ở thanh dưới
+            UIView *btn = [self postFindLabelEqual:@[@"đăng", @"post", @"tiếp", @"next"] in:all];
+            if (!btn) btn = FBQFindViewByIDAnyWindow(@"composer-post-button");
+            if (!btn) btn = FBQFindViewByIDAnyWindow(@"composer-right-button");
+            if (btn) {
+                NSString *l = Norm(btn.accessibilityLabel);
+                if ([l isEqualToString:Norm(@"đăng")] || [l isEqualToString:@"post"]) gFBQPostSentPost = YES;
+                FBQActivateView(btn);
+                gFBQPostPresses++;
+                gFBQPostQuiet = 0;
+                gFBQPostTicks = 0;
+                [self postNext:5];
+                return;
+            }
+            if (gFBQPostTicks > 8) { [self postFail:@"không thấy nút Tiếp/Đăng (composer-post-button)"]; return; }
+            [self postNext:4];
+            return;
+        }
+        case 5: {   // đi qua: xem lại đối tượng > chọn đối tượng > xem trước > Đăng
+            BOOL previewOpen = NO, hasReview = NO, hasWho = NO;
+            for (UIView *v in all) {
+                if ([NSStringFromClass(v.class) containsString:@"ComposerPostPreview"]) previewOpen = YES;
+                NSString *l = Norm(v.accessibilityLabel);
+                if (!l.length) continue;
+                if ([l isEqualToString:Norm(@"xem lại đối tượng")]) hasReview = YES;
+                if ([l hasPrefix:Norm(@"ai có thể nhìn thấy bài viết")]) hasWho = YES;
+            }
+            BOOL screenOpen = composerOpen || previewOpen || hasReview || hasWho;
+            if (!screenOpen) {
+                if (++gFBQPostQuiet < 2) { [self postNext:5]; return; }   // chờ thêm một nhịp cho chắc
+                gFBQPostBusy = NO;
+                gFBQPostStage = 0;
+                [self toast:(gFBQPostSentPost ? @"Đã đăng bài ✓" : @"Màn soạn bài đã đóng nhưng chưa bấm Đăng")];
+                return;
+            }
+            gFBQPostQuiet = 0;
+            if (gFBQPostPresses < 10) {
+                UIView *btn = nil;
+                if (hasReview) btn = [self postFindLabelEqual:@[@"tiếp tục", @"continue"] in:all];
+                if (!btn && hasWho) btn = [self postFindLabelEqual:@[@"xong", @"done"] in:all];
+                if (!btn && !gFBQPostSentPost) {
+                    btn = [self postFindLabelEqual:@[@"đăng", @"post"] in:all];
+                    if (btn) gFBQPostSentPost = YES;
+                    else if (composerOpen && !previewOpen) btn = [self postFindLabelEqual:@[@"tiếp", @"next"] in:all];
+                }
+                if (btn) {
+                    FBQActivateView(btn);
+                    gFBQPostPresses++;
+                    gFBQPostTicks = 0;
+                    [self postNext:5];
+                    return;
+                }
+            }
+            if (gFBQPostTicks > 16) {
+                [self postFail:(gFBQPostSentPost ? @"đã bấm Đăng nhưng màn hình chưa đóng" : @"không thấy nút để đi tiếp (gửi dump màn hiện tại)")];
+                return;
+            }
+            [self postNext:5];
+            return;
+        }
+        default:
+            gFBQPostBusy = NO;
+            return;
+    }
 }
 
 #pragma mark Vòng lặp hợp nhất (Like + Bình luận + Kết bạn gợi ý)
