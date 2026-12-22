@@ -3272,9 +3272,86 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
 
 @end
 
+#pragma mark - Cầu nối URL cho bản clone: fb2 sang fb
+
+// Bản clone chỉ đăng ký scheme "fb2" để link mở đúng clone, không tranh với Facebook gốc.
+// App Facebook chỉ hiểu link dạng fb://..., nên khi nhận link của clone ta đổi lại trước khi đưa cho app:
+//   fb2://uid/1993849903  ->  fb://profile/1993849903   (mở trang cá nhân theo UID)
+//   fb2://<đường dẫn khác> ->  fb://<đường dẫn khác>
+static BOOL FBQIsCloneScheme(NSString *sc) {
+    NSString *l = sc.lowercaseString;
+    return [l isEqualToString:@"fb2"] || [l isEqualToString:@"fbclone2"];
+}
+
+static NSURL *FBQCloneRewriteURL(NSURL *url) {
+    if (![url isKindOfClass:NSURL.class] || !FBQIsCloneScheme(url.scheme)) return url;
+    NSString *abs = url.absoluteString;
+    NSRange r = [abs rangeOfString:@":"];
+    if (r.location == NSNotFound) return url;
+    NSString *rest = [abs substringFromIndex:r.location + 1];          // "//uid/123" hoặc "uid/123"
+    while ([rest hasPrefix:@"/"]) rest = [rest substringFromIndex:1];
+
+    if ([rest.lowercaseString hasPrefix:@"uid/"]) {
+        NSString *uid = [rest substringFromIndex:4];
+        NSRange q = [uid rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+        if (q.location != NSNotFound) uid = [uid substringToIndex:q.location];
+        if (uid.length) {
+            NSURL *pu = [NSURL URLWithString:[@"fb://profile/" stringByAppendingString:uid]];
+            if (pu) return pu;
+        }
+    }
+    NSURL *nu = [NSURL URLWithString:[@"fb://" stringByAppendingString:rest]];
+    return nu ?: url;
+}
+
+static IMP gFBQOrigOpenURLOptions = NULL;
+static IMP gFBQOrigOpenURLLegacy = NULL;
+static IMP gFBQOrigHandleOpenURL = NULL;
+static IMP gFBQOrigSetDelegate = NULL;
+static BOOL gFBQBridgeInstalled = NO;
+
+static BOOL FBQSwOpenURLOptions(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *opts) {
+    return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))gFBQOrigOpenURLOptions)(self, _cmd, app, FBQCloneRewriteURL(url), opts);
+}
+static BOOL FBQSwOpenURLLegacy(id self, SEL _cmd, UIApplication *app, NSURL *url, NSString *src, id ann) {
+    return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSString *, id))gFBQOrigOpenURLLegacy)(self, _cmd, app, FBQCloneRewriteURL(url), src, ann);
+}
+static BOOL FBQSwHandleOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url) {
+    return ((BOOL (*)(id, SEL, UIApplication *, NSURL *))gFBQOrigHandleOpenURL)(self, _cmd, app, FBQCloneRewriteURL(url));
+}
+
+static void FBQInstallCloneURLBridge(void) {
+    if (gFBQBridgeInstalled) return;
+    id del = UIApplication.sharedApplication.delegate;
+    if (!del) return;
+    gFBQBridgeInstalled = YES;
+    Class c = [del class];
+    Method m = class_getInstanceMethod(c, @selector(application:openURL:options:));
+    if (m) gFBQOrigOpenURLOptions = method_setImplementation(m, (IMP)FBQSwOpenURLOptions);
+    m = class_getInstanceMethod(c, @selector(application:openURL:sourceApplication:annotation:));
+    if (m) gFBQOrigOpenURLLegacy = method_setImplementation(m, (IMP)FBQSwOpenURLLegacy);
+    m = class_getInstanceMethod(c, @selector(application:handleOpenURL:));
+    if (m) gFBQOrigHandleOpenURL = method_setImplementation(m, (IMP)FBQSwHandleOpenURL);
+}
+
+// Cài ngay khi app gán delegate (sớm hơn mọi lần mở link lúc khởi động nguội)
+static void FBQSwSetDelegate(id self, SEL _cmd, id delegate) {
+    ((void (*)(id, SEL, id))gFBQOrigSetDelegate)(self, _cmd, delegate);
+    FBQInstallCloneURLBridge();
+}
+
+static void FBQHookCloneURLBridge(void) {
+    Method m = class_getInstanceMethod(UIApplication.class, @selector(setDelegate:));
+    if (m) gFBQOrigSetDelegate = method_setImplementation(m, (IMP)FBQSwSetDelegate);
+    FBQInstallCloneURLBridge();     // phòng trường hợp delegate đã có sẵn
+}
+
 #pragma mark - Entry
 
 __attribute__((constructor)) static void FBQInit(void) {
+    FBQHookCloneURLBridge();
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { FBQInstallCloneURLBridge(); }];
     __block id obs = [NSNotificationCenter.defaultCenter
         addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
