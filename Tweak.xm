@@ -219,7 +219,12 @@ static NSArray *FBQKCLoad(NSString *name) {
     return [p isKindOfClass:NSArray.class] ? p : @[];
 }
 
+// Clone dùng nhóm keychain riêng (đặt ở FBQTryIsolateKCGroup bên dưới)
+static BOOL gFBQIsolateKC = NO;
+static NSString *gFBQIsolateInfo = nil;     // kết quả, để báo bằng toast
+
 static void FBQSyncKeychain(void) {
+    if (gFBQIsolateKC) return;     // clone đã có nhóm keychain riêng: không xuất/xoá/nhập keychain nữa
     NSMutableDictionary *st = FBQLoadState();
     NSString *owner = st[@"kcOwner"] ?: @"default";
     NSString *want = FBQCurrentProfile();
@@ -359,10 +364,48 @@ static void FBQResolveKCGroup(void) {
                                               (__bridge id)kSecAttrAccount: acc });
 }
 
+// Bản clone (Info.plist có khoá FBQCloneProfile) dùng nhóm keychain riêng: <TeamID>.fbq.<tên>.
+// Nhờ vậy clone và app chính không chung keychain dù ký cùng một chứng chỉ.
+
+static void FBQTryIsolateKCGroup(void) {
+    id tagObj = [NSBundle.mainBundle objectForInfoDictionaryKey:@"FBQCloneProfile"];
+    if (![tagObj isKindOfClass:NSString.class] || ![(NSString *)tagObj length]) return;   // app chính: giữ nguyên
+    NSString *tag = [(NSString *)tagObj stringByReplacingOccurrencesOfString:@"." withString:@"-"];
+    NSString *prefix = [gFBQRealKCGroup componentsSeparatedByString:@"."].firstObject;
+    if (!prefix.length) { gFBQIsolateInfo = @"Clone: không đọc được TeamID của nhóm keychain"; return; }
+    NSString *cand = [NSString stringWithFormat:@"%@.fbq.%@", prefix, tag];
+    NSString *acc = [NSUUID UUID].UUIDString;
+    NSDictionary *add = @{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                           (__bridge id)kSecAttrService: @"fbq.probe",
+                           (__bridge id)kSecAttrAccount: acc,
+                           (__bridge id)kSecAttrAccessGroup: cand,
+                           (__bridge id)kSecValueData: [@"x" dataUsingEncoding:NSUTF8StringEncoding] };
+    OSStatus st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    if (st == errSecSuccess) {
+        SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                                                  (__bridge id)kSecAttrService: @"fbq.probe",
+                                                  (__bridge id)kSecAttrAccount: acc,
+                                                  (__bridge id)kSecAttrAccessGroup: cand });
+        gFBQRealKCGroup = cand;
+        gFBQIsolateKC = YES;
+        gFBQIsolateInfo = [NSString stringWithFormat:@"Clone: keychain riêng (%@)", cand];
+    } else {
+        gFBQIsolateInfo = [NSString stringWithFormat:@"Clone: KHÔNG tách được keychain (lỗi %d, chứng chỉ không cho nhóm riêng)", (int)st];
+    }
+}
+
 static NSDictionary *FBQFixGroup(CFDictionaryRef cf) {
     NSDictionary *q = (__bridge NSDictionary *)cf;
     if (![q isKindOfClass:NSDictionary.class] || !gFBQRealKCGroup.length) return q;
     id g = q[(__bridge id)kSecAttrAccessGroup];
+    if (gFBQIsolateKC) {
+        // Bản clone: ép mọi thao tác về nhóm riêng, kể cả khi app không nêu nhóm
+        if (q[(__bridge id)kSecValuePersistentRef]) return q;
+        if ([g isKindOfClass:NSString.class] && [(NSString *)g isEqualToString:gFBQRealKCGroup]) return q;
+        NSMutableDictionary *m = [q mutableCopy];
+        m[(__bridge id)kSecAttrAccessGroup] = gFBQRealKCGroup;
+        return m;
+    }
     if (![g isKindOfClass:NSString.class] || [g isEqualToString:gFBQRealKCGroup]) return q;
     NSMutableDictionary *m = [q mutableCopy];
     m[(__bridge id)kSecAttrAccessGroup] = gFBQRealKCGroup;
@@ -389,6 +432,7 @@ static OSStatus fbq_new_SecItemDelete(CFDictionaryRef q) {
 static void FBQInstallKeychainFix(void) {
     FBQResolveKCGroup();
     if (!gFBQRealKCGroup.length) return;
+    FBQTryIsolateKCGroup();
     FBQHookFunc("SecItemAdd", (void *)fbq_new_SecItemAdd, (void **)&fbq_orig_SecItemAdd);
     FBQHookFunc("SecItemCopyMatching", (void *)fbq_new_SecItemCopyMatching, (void **)&fbq_orig_SecItemCopyMatching);
     FBQHookFunc("SecItemUpdate", (void *)fbq_new_SecItemUpdate, (void **)&fbq_orig_SecItemUpdate);
@@ -1924,6 +1968,11 @@ static void FBQStartAntiDebugWatch(FBQController *owner) {
                                 @"fbq.postText": @"" }];
     void (^startReal)(void) = ^{
         [self reallyInstall];
+        if (gFBQIsolateInfo.length) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self toast:gFBQIsolateInfo];
+            });
+        }
         FBQLicenseStartBackgroundRecheck(self);
         FBQStartAntiDebugWatch(self);
     };
